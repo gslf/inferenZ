@@ -47,6 +47,8 @@ Prefill processes the prompt in chunks of up to 512 tokens. For each layer:
 - tokens are grouped by expert (expert-major);
 - each expert is read once per chunk and applied to all of its tokens.
 
+On the reference laptop prefill is bound by compute, not by the SSD: with a warm cache the layers wait on reads for 2 to 3% of the time (`tools/bench_prefill.py`, 3875-token prompt).
+
 Short prompts are the hard case. With top-10 of 512, 100 tokens already touch 512 · (1 − (502/512)^100) ≈ 440 distinct experts per layer, each for a token or two. A short prompt is therefore bound by the SSD unless most experts are resident.
 
 ## Routing traces

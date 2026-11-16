@@ -14,6 +14,7 @@
 #define Q_HC_RANK 320
 #define Q_VOCAB 248320
 #define Q_EOS 248044                       // <|endoftext|>: also the n-gram segment separator
+#define Q_IM_START 248045
 #define Q_IM_END 248046
 #define Q_RMS_EPS 1e-6f
 

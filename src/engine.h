@@ -23,6 +23,10 @@ typedef struct {
     int spec_k;                 // draft tokens per step (1..3)
     bool exact_head;            // ignore the screening head: full exact LM head in RAM (validation)
     int lookahead;              // decode: prefetch the experts the next layer's router predicts (0 = off)
+    int prefix_cache;           // saved prompt openings (system block with the tools) reused across requests (0 = off)
+    bool read_ahead;            // after a reply, read it back as the client will send it, while idle (engine_realign)
+    const char *state_dir;      // sequence states kept on disk: directory, "auto" (~/.cache/inferenz/state) or "off"
+    double state_space_gb;      // disk space those states may take; the least recently used are deleted
     const char *hotlist;        // expert warm-start scores file: path, "auto" or "off"
     const char *route_trace;    // write routing trace for offline cache simulation (optional)
     int verbose;
@@ -53,6 +57,8 @@ typedef struct {
     double t_prefill, t_decode, ttft;
     int drafted, accepted;
     const char *finish_reason;   // "stop", "length", "abort"
+    uint64_t seq;                // this request's number (engine_realign)
+    int realigned;               // prompt tokens already read ahead of this request, while the engine was idle
 } gen_result;
 
 // Called for every generated token. Return false to stop generation.
@@ -60,9 +66,20 @@ typedef bool (*gen_cb)(void *ud, int token);
 
 // Generate a continuation of `prompt`. The engine keeps the state of the previous call and reuses the longest
 // common token prefix it can (chat clients resend the whole history): the attention cache is positional, and the
-// recurrent DeltaNet state is checkpointed before the last prompt token of every request.
+// recurrent DeltaNet state is checkpointed before the last prompt token of every request. The state at the end of a
+// long opening (the system block, up to its <|im_end|>) is also saved, so a later request that starts the same way
+// resumes there even after other requests (opts.prefix_cache).
 int engine_generate(inz_engine *e, const int32_t *prompt, int n_prompt, const gen_opts *g, gen_cb cb, void *ud,
                     gen_result *res);
+
+// Reading ahead while idle. After a reply the engine knows most of what the client sends next: the conversation it
+// just read, with the reply added as an assistant message. `reply` is that message as the chat template renders it,
+// ending with the token that opens the next message. The engine goes back to the start of the prompt's last message
+// and reads on from there: the last message again when the client keeps it, or straight to the reply when the client
+// replaces it every round (a status message). Which of the two a client does is learned from its previous request.
+// A wrong guess costs the time spent here and nothing else: the next request resumes where it would have anyway.
+// `seq` is the request the reply belongs to; nothing happens if another request ran since.
+void engine_realign(inz_engine *e, uint64_t seq, const int32_t *reply, int n_reply);
 
 // Evaluate tokens from an empty context and return logits for the last `last` positions (0 = all) as a
 // malloc'ed [last][vocab] array. With `stepwise`, those positions go through the decode path one at a time.

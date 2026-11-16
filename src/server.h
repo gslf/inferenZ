@@ -3,6 +3,7 @@
 
 #include "engine.h"
 
-int server_run(inz_engine *e, const char *host, int port, const char *api_key);
+// effort: reasoning effort for chat requests that do not set one (NULL = the template's default)
+int server_run(inz_engine *e, const char *host, int port, const char *api_key, const char *effort);
 
 #endif

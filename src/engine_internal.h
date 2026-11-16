@@ -80,6 +80,28 @@ typedef struct {
 } q_state;
 
 #define Q_MAX_T 512          // tokens per forward call (prefill chunk)
+#define Q_PSNAP_MAX 8        // prefix snapshots: at most this many slots (opt.prefix_cache)
+#define Q_PSNAP_MIN 512      // shortest opening worth saving
+#define Q_PSNAP_LEN 12288    // longest opening saved (bounds the memory)
+typedef struct {             // the state after the first n tokens of an earlier prompt
+    int n;                   // 0: empty slot
+    int32_t *tok;            // [n]
+    q_state rec;             // recurrent state (S, conv, ple_conv) at position n
+    float *x;                // final residual of position n - 1 (MTP input), 4H
+    int mtp_valid;
+    uint16_t *k, *v;         // [N_ATT][n][Q_KV]
+    float *ik;               // [N_ATT][n][Q_IDX_HD]
+    float *bk;               // [N_ATT][n / Q_IDX_BLOCK][Q_IDX_HD]
+    uint64_t used, hits;     // LRU stamp, reuses
+} q_psnap;
+
+#define Q_DSNAP_MAX 256
+typedef struct {             // a state saved on disk: the first n tokens of some prompt, by their hash
+    uint64_t hash;
+    int n;
+    uint64_t bytes;
+    int64_t used;            // file modification time: the LRU order
+} q_dsnap;
 
 struct inz_engine {
     inz_opts opt;
@@ -122,10 +144,26 @@ struct inz_engine {
     q_state ck;              // recurrent state checkpoint (S, conv, ple_conv) taken at position ck_pos
     int ck_pos;              // -1: none
     float *ck_x;             // the final residual of position ck_pos - 1 (MTP input), 4H
+    q_state cm;              // recurrent state at the start of the last message of a prompt (cm_pos): a client that
+    int cm_pos;              // replaces a trailing status message resumes there (-1: none)
+    float *cm_x;             // the final residual of position cm_pos - 1
     q_state snap[Q_SPEC_MAX];  // recurrent state after token t of a verify batch, for t < snap_n
     int snap_n;
     float *x_last;           // final residual (after layer 47) of position n_past - 1, 4H
     int mtp_valid;           // MTP cache slots [0, mtp_valid) are filled
+    q_psnap psnap[Q_PSNAP_MAX];  // saved openings (opt.prefix_cache slots used)
+    int n_psnap;
+    uint64_t psnap_clock;
+    uint64_t seq;            // requests so far
+    int32_t *tail_tok;       // the last message of the previous prompt (engine_realign)
+    int tail_at, tail_n;     // its position (-1: none) and length
+    bool tail_known, tail_replaced;  // what the client did with it in its next request
+    int ahead_from, ahead_to;        // tokens [from, to) read ahead while idle; from < 0: none
+    uint64_t ahead_runs, ahead_hits, ahead_tokens, ahead_used;
+    char state_dir[900];     // "" when states are not kept on disk
+    q_dsnap dsnap[Q_DSNAP_MAX];
+    int n_dsnap;
+    uint64_t dsnap_saved, dsnap_loaded, dsnap_tokens;  // files written, restored, prompt tokens those restores skipped
     uint64_t state_bytes;    // attention cache + recurrent state, for the memory report
     // scratch for one forward call
     float *X, *Xn, *xin, *y, *inj, *tmp, *tmp2, *big;

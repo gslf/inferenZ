@@ -26,6 +26,7 @@ typedef struct {
     char *diag_json, *metrics;
     double diag_time;
     const char *api_key;
+    const char *effort;     // default reasoning effort (inz serve --effort)
     char model_id[64];
     volatile int stop;
 } srv;
@@ -253,6 +254,7 @@ static void handle_completion(http_req *r, http_conn *c, bool chat) {
         if (!msgs || msgs->type != JARR) { send_error(c, 400, "messages must be an array"); json_free(req); return; }
         effort = json_str(json_get(req, "reasoning_effort"), NULL);
         if (!effort) effort = json_str(json_path(req, "reasoning.effort"), NULL);
+        if (!effort) effort = g_srv.effort;
         tools = json_get(req, "tools");
         prompt = chat_render(msgs, tools, effort, true);
     } else {
@@ -397,6 +399,48 @@ static void handle_completion(http_req *r, http_conn *c, bool chat) {
         http_send_json(c, 200, w.buf);
         jw_free(&w);
     }
+    // While the client runs its tools or the user reads, read what comes back: this reply as an assistant message.
+    // A client that returns the reasoning has sent some in an earlier assistant message; most do not.
+    if (chat && rc == 0 && !g.client_gone && !g.stopped_by_string && strcmp(finish, "length") &&
+        (g.cp.content_len || tool_calls)) {
+        bool keeps_reasoning = false;
+        for (const jval *m = json_get(req, "messages")->child; m; m = m->next) {
+            const jval *rcn = json_get(m, "reasoning_content");
+            if (rcn && rcn->type == JSTR && rcn->len) keeps_reasoning = true;
+        }
+        jw w;
+        jw_init(&w);
+        jw_arr(&w);
+        jw_obj(&w);
+        jw_kstr(&w, "role", "assistant");
+        jw_key(&w, "content");
+        jw_strn(&w, g.cp.content ? g.cp.content : "", g.cp.content_len);
+        if (keeps_reasoning && g.cp.reasoning_len) { jw_key(&w, "reasoning_content"); jw_strn(&w, g.cp.reasoning, g.cp.reasoning_len); }
+        if (tool_calls) { jw_key(&w, "tool_calls"); jw_raw(&w, tool_calls); }
+        jw_obj_end(&w);
+        jw_arr_end(&w);
+        char perr[64];
+        jval *one = json_parse(w.buf, strlen(w.buf), perr, sizeof(perr));
+        jw_free(&w);
+        char *text = one ? chat_render(one, NULL, "none", false) : NULL;
+        if (text && *text) {
+            const size_t tl = strlen(text);
+            const int tcap = (int)tl + 16;
+            int32_t *rid = inz_malloc(sizeof(int32_t) * (size_t)tcap);
+            int rn = tok_encode(tok, text, tl, true, rid, tcap - 1);
+            const int im_start = tok_find(tok, "<|im_start|>");
+            if (rn > 0 && im_start >= 0) {
+                rid[rn++] = im_start;            // whatever comes next opens with it
+                pthread_mutex_lock(&g_srv.mu);
+                engine_realign(g_srv.eng, res.seq, rid, rn);
+                publish_diag(true);
+                pthread_mutex_unlock(&g_srv.mu);
+            }
+            free(rid);
+        }
+        free(text);
+        json_free(one);
+    }
     free(tool_calls);
     free(g.text);
     chat_parser_free(&g.cp);
@@ -489,10 +533,11 @@ static void handle(http_req *r, http_conn *c, void *ud) {
 
 static void on_sigint(int s) { (void)s; g_srv.stop = 1; }
 
-int server_run(inz_engine *e, const char *host, int port, const char *api_key) {
+int server_run(inz_engine *e, const char *host, int port, const char *api_key, const char *effort) {
     memset(&g_srv, 0, sizeof(g_srv));
     g_srv.eng = e;
     g_srv.api_key = api_key;
+    g_srv.effort = effort;
     pthread_mutex_init(&g_srv.mu, NULL);
     pthread_mutex_init(&g_srv.diag_mu, NULL);
     publish_diag(true);

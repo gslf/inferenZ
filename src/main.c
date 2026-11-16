@@ -46,7 +46,8 @@ static void usage(void) {
             "  -c, --ctx N             context length (default 32768)\n"
             "      --cache SIZE        expert cache budget, e.g. 40G (default: free RAM minus the reserve)\n"
             "      --ram-reserve GB    RAM left to the rest of the system when sizing the cache (default: max(10, 30%%))\n"
-            "      --effort E          reasoning effort: none, low, medium, high (default high)\n"
+            "      --effort E          reasoning effort: none, low, medium, high (default high);\n"
+            "                          for serve, the default of API requests that set none\n"
             "      --temp T            sampling temperature for run (default 1.0, the model's own)\n"
             "      --no-spec           disable MTP speculative decoding\n"
             "      --spec-k N          tokens drafted per step by the MTP layer (1-3, default 1)\n"
@@ -55,6 +56,11 @@ static void usage(void) {
             "      --sqpoll CPU        io_uring submission thread on CPU (default: a low-power core; -1 off)\n"
             "      --cache-decay D     expert cache LRFU decay per token (default 0.01; 0 = LFU, 0.2 ~ LRU)\n"
             "      --hotlist F         expert warm-start scores: file, auto or off (default auto)\n"
+            "      --prefix-cache N    prompt openings (system block, tools) kept for later requests (default 2, 0 off)\n"
+            "      --state-dir DIR     keep prompt states on disk across restarts and conversations (default auto:\n"
+            "                          ~/.cache/inferenz/state; off disables)\n"
+            "      --state-space GB    disk space for those states (default 16)\n"
+            "      --no-read-ahead     do not read the reply back into the prompt state while idle\n"
             "      --route-trace FILE  record routing decisions for offline cache simulation\n"
             "  -v                      verbose\n",
             INZ_VERSION);
@@ -67,6 +73,8 @@ static const struct option common_opts[] = {
     {"prompt", required_argument, 0, 'p'}, {"tokens", required_argument, 0, 'n'}, {"api-key", required_argument, 0, 1009},
     {"hotlist", required_argument, 0, 1010}, {"mlock", no_argument, 0, 1011}, {"temp", required_argument, 0, 1013},
     {"cache-decay", required_argument, 0, 1015}, {"sqpoll", required_argument, 0, 1018}, {"spec-k", required_argument, 0, 1021}, {"exact-head", no_argument, 0, 1022}, {"lookahead", required_argument, 0, 1023}, {"ram-reserve", required_argument, 0, 1024},
+    {"prefix-cache", required_argument, 0, 1025},
+    {"no-read-ahead", no_argument, 0, 1030}, {"state-dir", required_argument, 0, 1028}, {"state-space", required_argument, 0, 1029},
     {0, 0, 0, 0}};
 
 typedef struct {
@@ -108,6 +116,10 @@ static void parse_common(int argc, char **argv, cli *c) {
         case 1022: c->eo.exact_head = true; break;
         case 1023: c->eo.lookahead = atoi(optarg); break;
         case 1024: c->eo.ram_reserve_gb = atof(optarg); break;
+        case 1025: c->eo.prefix_cache = atoi(optarg); break;
+        case 1030: c->eo.read_ahead = false; break;
+        case 1028: c->eo.state_dir = optarg; break;  // directory, "auto" or "off"
+        case 1029: c->eo.state_space_gb = atof(optarg); break;
         default: usage(); exit(1);
         }
     }
@@ -233,7 +245,7 @@ static int cmd_serve(int argc, char **argv) {
     char err[512];
     inz_engine *e = engine_open(&c.eo, err, sizeof(err));
     if (!e) { fprintf(stderr, "inz: %s\n", err); return 1; }
-    int rc = server_run(e, c.host, c.port, c.api_key);
+    int rc = server_run(e, c.host, c.port, c.api_key, c.effort);
     engine_close(e);
     return rc;
 }

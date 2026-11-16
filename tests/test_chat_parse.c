@@ -54,6 +54,16 @@ int main(void) {
     run("unknown tool, json value",
         "</think>\n\n<tool_call>\n<function=other>\n<parameter=n>\n7\n</parameter>\n<parameter=s>\nhello\n</parameter>\n</function>\n</tool_call>",
         true, tools, "", "", "{\\\"n\\\": 7, \\\"s\\\": \\\"hello\\\"}");
+    run("near-miss function name",
+        "</think>\n\n<tool_call>\n<function=run.c>\n<parameter=source>\na\n</parameter>\n</function>\n</tool_call>",
+        true, tools, "", "", "\"name\": \"run_c\"");
+    run("near-miss parameter name",
+        "</think>\n\n<tool_call>\n<function=run_c>\n<parameter=Timeout>\n3\n</parameter>\n<parameter=sourse>\nb\n</parameter>\n"
+        "</function>\n</tool_call>",
+        true, tools, "", "", "{\\\"timeout\\\": 3, \\\"source\\\": \\\"b\\\"}");
+    run("far name is left alone",
+        "</think>\n\n<tool_call>\n<function=compile>\n<parameter=source>\na\n</parameter>\n</function>\n</tool_call>",
+        true, tools, "", "", "\"name\": \"compile\"");
     run("newlines inside reasoning", "a\n\nb\n</think>\nc", true, NULL, "a\n\nb", "c", NULL);
     printf("%s\n", fails ? "FAILURES" : "all parser tests passed");
     return fails != 0;

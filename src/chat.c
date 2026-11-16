@@ -150,6 +150,9 @@ static const char *reasoning_text(const char *eff) {
 
 static const char *role_of(const jval *m) { return json_str(json_get(m, "role"), ""); }
 
+// OpenAI's developer role carries system instructions; the template knows only "system"
+static bool is_system(const char *role) { return !strcmp(role, "system") || !strcmp(role, "developer"); }
+
 // tool call arguments as an object: OpenAI clients send a JSON string, the template iterates over items
 static jval *args_object(const jval *args, jval **owned) {
     *owned = NULL;
@@ -171,7 +174,7 @@ char *chat_render(const jval *messages, const jval *tools, const char *effort, b
     const char *ri = thinking ? reasoning_text(eff) : "";
     const size_t nmsg = messages && messages->type == JARR ? messages->len : 0;
     const jval *first = json_at(messages, 0);
-    const bool first_system = first && !strcmp(role_of(first), "system");
+    const bool first_system = first && is_system(role_of(first));
 
     if (tools && tools->type == JARR && tools->len) {
         sb_puts(&s, IM_START "system\n");
@@ -228,8 +231,10 @@ char *chat_render(const jval *messages, const jval *tools, const char *effort, b
         const char *role = role_of(m);
         size_t cn;
         char *content = trimmed(json_get(m, "content"), &cn);
-        if (!strcmp(role, "system")) {
-            // only valid first; rendered above
+        if (is_system(role)) {
+            // the first one is rendered above. The template rejects a later one; an agent harness sends them
+            // (runtime state, policies), so it gets a system block where it stands
+            if (i > 0) { sb_puts(&s, IM_START "system\n"); sb_put(&s, content, cn); sb_puts(&s, IM_END "\n"); }
         } else if (!strcmp(role, "user")) {
             sb_puts(&s, IM_START "user\n"); sb_put(&s, content, cn); sb_puts(&s, IM_END "\n");
         } else if (!strcmp(role, "assistant")) {
@@ -406,6 +411,60 @@ static const char *param_type(const jval *tools, const char *fn, size_t fnl, con
     return NULL;
 }
 
+// Names the model wrote that are not declared. A call to an unknown function, or with an unknown parameter, can only
+// fail, so a near miss is taken as the declared name it resembles: the same letters with another case or separator
+// (fs.read for fs_read), or one that differs by one or two characters when no other declared name is as close.
+// Anything further away is passed through unchanged and the client rejects it. The model's own text is not touched;
+// the client sends the corrected call back with the conversation.
+static char fold(char c) {
+    if (c >= 'A' && c <= 'Z') return (char)(c - 'A' + 'a');
+    return c == '.' || c == '-' || c == ' ' ? '_' : c;
+}
+
+static int name_distance(const char *a, size_t al, const char *b, size_t bl) {
+    if (al > 63 || bl > 63) return 99;
+    int prev[64], cur[64];
+    for (size_t j = 0; j <= bl; j++) prev[j] = (int)j;
+    for (size_t i = 1; i <= al; i++) {
+        cur[0] = (int)i;
+        for (size_t j = 1; j <= bl; j++) {
+            const int sub = prev[j - 1] + (fold(a[i - 1]) != fold(b[j - 1]));
+            const int del = prev[j] + 1, ins = cur[j - 1] + 1;
+            cur[j] = sub < del ? (sub < ins ? sub : ins) : (del < ins ? del : ins);
+        }
+        memcpy(prev, cur, sizeof(int) * (bl + 1));
+    }
+    return prev[bl];
+}
+
+// `first` is a list of candidates, each named by its key (keyed) or by its "name" (a tools array). Returns the
+// declared name to use for `name`, or NULL to keep it as written.
+static const char *nearest_name(const jval *first, bool keyed, const char *name, size_t nl) {
+    while (nl && (name[nl - 1] == ' ' || name[nl - 1] == '\n' || name[nl - 1] == '\r')) nl--;
+    const char *best = NULL;
+    int bd = 99, ties = 0;
+    for (const jval *c = first; c; c = c->next) {
+        const jval *f = keyed ? c : json_get(c, "function") ? json_get(c, "function") : c;
+        const char *cand = keyed ? c->key : json_str(json_get(f, "name"), "");
+        if (!cand || !*cand) continue;
+        const int d = name_distance(name, nl, cand, strlen(cand));
+        if (d == 0 && strlen(cand) == nl && !memcmp(cand, name, nl)) return NULL;  // declared as written
+        if (d < bd) { bd = d; best = cand; ties = 1; }
+        else if (d == bd) ties++;
+    }
+    const int allowed = nl >= 9 ? 2 : nl >= 4 ? 1 : 0;
+    return best && ties == 1 && bd <= allowed ? best : NULL;
+}
+
+static const jval *tool_properties(const jval *tools, const char *fn, size_t fnl) {
+    for (const jval *t = tools && tools->type == JARR ? tools->child : NULL; t; t = t->next) {
+        const jval *f = json_get(t, "function") ? json_get(t, "function") : t;
+        const char *name = json_str(json_get(f, "name"), "");
+        if (strlen(name) == fnl && !memcmp(name, fn, fnl)) return json_path(f, "parameters.properties");
+    }
+    return NULL;
+}
+
 // A parameter value is raw text between "<parameter=x>\n" and "\n</parameter>". Strings stay strings; other
 // declared types (or, without a schema, text that parses as JSON) are passed through as JSON values.
 static void put_value(sbuf *out, const char *v, size_t n, const char *type) {
@@ -435,7 +494,10 @@ char *chat_parser_finish(chat_parser *p, const char **dr, size_t *nr, const char
         const char *name = fnp + strlen("<function=");
         const char *gt = memstr(name, (size_t)(end - name), ">");
         if (!gt) break;
-        const size_t nl = (size_t)(gt - name);
+        size_t nl = (size_t)(gt - name);
+        const char *fixed = nearest_name(p->tools && p->tools->type == JARR ? p->tools->child : NULL, false, name, nl);
+        if (fixed) { name = fixed; nl = strlen(fixed); }
+        const jval *props = tool_properties(p->tools, name, nl);
         const char *body = gt + 1;
         const char *fend = memstr(body, (size_t)(end - body), "</function>");
         if (!fend) fend = end;
@@ -453,9 +515,12 @@ char *chat_parser_finish(chat_parser *p, const char **dr, size_t *nr, const char
             if (!ve) ve = fend;
             if (!first) sb_puts(&args, ", ");
             first = false;
-            py_json_str(&args, pn, (size_t)(pg - pn));
+            size_t pl = (size_t)(pg - pn);
+            const char *pfixed = props ? nearest_name(props->child, true, pn, pl) : NULL;
+            if (pfixed) { pn = pfixed; pl = strlen(pfixed); }
+            py_json_str(&args, pn, pl);
             sb_puts(&args, ": ");
-            put_value(&args, v, (size_t)(ve - v), param_type(p->tools, name, nl, pn, (size_t)(pg - pn)));
+            put_value(&args, v, (size_t)(ve - v), param_type(p->tools, name, nl, pn, pl));
             q = ve < fend ? ve + strlen("</parameter>") : fend;
         }
         sb_puts(&args, "}");

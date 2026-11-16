@@ -29,7 +29,7 @@ What lives where, from the fastest tier to the slowest:
 |---|---|---|
 | RAM | dense weights, read for every token | one anonymous arena, loaded once, never paged out |
 | RAM | expert cache: the experts in use | huge-page arena with LRFU eviction, as many experts as the memory budget allows |
-| RAM | recurrent state | the DeltaNet state (113 MB, f32), its checkpoint and the speculative snapshots |
+| RAM | recurrent state | the DeltaNet state (113 MB, f32), its checkpoint, the speculative snapshots and the prefix snapshots |
 | RAM | attention caches | K/V in f16 and the indexer keys, for 13 QSA layers (12 + the MTP layer); pages are touched only as the context grows |
 | SSD | the other experts | one 4 KiB-aligned blob per expert, one `O_DIRECT` read per miss |
 | SSD | n-gram table (48 GiB) | memory-mapped; 16 random rows of 160 bytes per token, the hot ones stay in the page cache |
@@ -55,8 +55,11 @@ Same layer structure, batched. Projections use the F16 GEMM (exact recipe) or th
 
 ## Sequence state
 
-The attention caches are positional. The DeltaNet state, its short convolutions and the n-gram convolution history are not, they summarize the whole prefix. Three mechanisms keep this cheap:
-- **checkpoint:** before the last prompt token of each request, so a resent conversation that diverges after that point does not recompute the prompt;
+The attention caches are positional. The DeltaNet state, its short convolutions and the n-gram convolution history are not, they summarize the whole prefix. Six mechanisms keep this cheap:
+- **checkpoints:** before the last prompt token of each request, and at the start of its last message, so a resent conversation that diverges after either point does not recompute the prompt;
+- **prefix snapshots:** the state and attention entries at the end of a long system block, so a later request with the same instructions and tools starts after them ([API.md](API.md#prefix-reuse));
+- **states on disk:** the openings, and the conversation in progress when the engine leaves it or stops, so a restart or a second conversation does not read a prompt again ([API.md](API.md#states-on-disk));
+- **reading ahead:** while idle after a reply, the engine reads that reply as the client will send it back ([API.md](API.md#reading-ahead-while-idle));
 - **speculative snapshots:** after each draft position of a verify pass, so a rejected draft costs a copy;
 - **MTP cache:** filled one position behind the main model.
 

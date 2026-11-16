@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "engine_internal.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
@@ -9,6 +10,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "diag.h"
@@ -24,6 +26,10 @@ void inz_opts_default(inz_opts *o) {
     o->spec = true;
     o->spec_k = 1;
     o->lookahead = 1;
+    o->prefix_cache = 2;      // agent harnesses: one opening for tool calls, one spare
+    o->read_ahead = true;
+    o->state_dir = "auto";    // ~/.cache/inferenz/state
+    o->state_space_gb = 16;
     o->hotlist = "auto";      // ~/.cache/inferenz/<model file>.<size>.scores
 }
 
@@ -426,6 +432,101 @@ static void rec_copy(q_state *dst, const q_state *src) {
     memcpy(dst->ple_conv, src->ple_conv, PLE_FLOATS * 4);
 }
 
+static bool use_mtp(const inz_engine *e);
+static void dsnap_write(inz_engine *e, const int32_t *tok, int n, const q_state *rec, const float *x, int mtp_valid,
+                        const q_psnap *kv);
+
+// Prefix snapshots. Chat clients, agent harnesses above all, resend the same opening (instructions and tools in the
+// system block) with every request while the rest of the prompt changes; requests of another shape may come in
+// between. The recurrent state cannot be rewound to the end of that opening, so it is saved there with the attention
+// entries before it, and restored by any later request that starts with the same tokens.
+static void psnap_free(q_psnap *s) {
+    if (!s->tok) return;
+    rec_free(&s->rec);
+    free(s->tok); free(s->x); free(s->k); free(s->v); free(s->ik); free(s->bk);
+    memset(s, 0, sizeof(*s));
+}
+
+// End of the opening: just after the first <|im_end|>, when it is long enough to be worth a snapshot.
+static int psnap_boundary(const inz_engine *e, const int32_t *prompt, int n_prompt) {
+    if (!e->n_psnap) return 0;
+    for (int i = 0; i < n_prompt && i < Q_PSNAP_LEN; i++)
+        if (prompt[i] == Q_IM_END) return i + 1 >= Q_PSNAP_MIN ? i + 1 : 0;
+    return 0;
+}
+
+// The longest snapshot that is a prefix of the prompt and leaves its last token to evaluate.
+static q_psnap *psnap_find(inz_engine *e, const int32_t *prompt, int n_prompt) {
+    q_psnap *best = NULL;
+    for (int i = 0; i < e->n_psnap; i++) {
+        q_psnap *s = &e->psnap[i];
+        if (s->n > 0 && s->n < n_prompt && (!best || s->n > best->n) &&
+            !memcmp(s->tok, prompt, sizeof(int32_t) * (size_t)s->n))
+            best = s;
+    }
+    return best;
+}
+
+// copy attention entries [0, n) between the cache (rows of ctx) and a snapshot (rows of n)
+static void psnap_kv(inz_engine *e, q_psnap *s, bool save) {
+    const size_t n = (size_t)s->n, ctx = (size_t)e->ctx, nb = n / Q_IDX_BLOCK, cb = ctx / Q_IDX_BLOCK;
+    for (size_t a = 0; a < N_ATT; a++) {
+        uint16_t *ck = e->st.k + a * ctx * Q_KV, *cv = e->st.v + a * ctx * Q_KV, *sk = s->k + a * n * Q_KV, *sv = s->v + a * n * Q_KV;
+        float *cik = e->st.ik + a * ctx * Q_IDX_HD, *sik = s->ik + a * n * Q_IDX_HD;
+        float *cbk = e->st.bk + a * cb * Q_IDX_HD, *sbk = s->bk + a * nb * Q_IDX_HD;
+        memcpy(save ? sk : ck, save ? ck : sk, sizeof(uint16_t) * n * Q_KV);
+        memcpy(save ? sv : cv, save ? cv : sv, sizeof(uint16_t) * n * Q_KV);
+        memcpy(save ? sik : cik, save ? cik : sik, sizeof(float) * n * Q_IDX_HD);
+        memcpy(save ? sbk : cbk, save ? cbk : sbk, sizeof(float) * nb * Q_IDX_HD);  // complete blocks only
+    }
+}
+
+// Save the current state, at the end of the opening prompt[0, n_past), in a free or the least recently used slot.
+static void psnap_save(inz_engine *e, const int32_t *prompt) {
+    const int n = e->n_past;
+    if (use_mtp(e) && e->mtp_valid != n - 1) return;  // MTP cache incomplete: a restore would turn MTP off
+    q_psnap *s = &e->psnap[0];
+    for (int i = 0; i < e->n_psnap; i++) {
+        q_psnap *c = &e->psnap[i];
+        if (c->n == n && !memcmp(c->tok, prompt, sizeof(int32_t) * (size_t)n)) { s = c; goto touch; }
+        if (c->used < s->used) s = c;  // empty slots have used == 0
+    }
+    psnap_free(s);
+    const size_t nn = (size_t)n;
+    s->tok = inz_malloc(sizeof(int32_t) * nn);
+    rec_alloc(&s->rec);
+    s->x = inz_malloc(sizeof(float) * Q_HCW);
+    s->k = inz_malloc(sizeof(uint16_t) * N_ATT * nn * Q_KV);
+    s->v = inz_malloc(sizeof(uint16_t) * N_ATT * nn * Q_KV);
+    s->ik = inz_malloc(sizeof(float) * N_ATT * nn * Q_IDX_HD);
+    s->bk = inz_malloc(sizeof(float) * N_ATT * (nn / Q_IDX_BLOCK + 1) * Q_IDX_HD);
+    s->n = n;
+    memcpy(s->tok, prompt, sizeof(int32_t) * nn);
+    rec_copy(&s->rec, &e->st);
+    memcpy(s->x, e->x_last, sizeof(float) * Q_HCW);
+    s->mtp_valid = e->mtp_valid;
+    psnap_kv(e, s, true);
+    dsnap_write(e, s->tok, s->n, &s->rec, s->x, s->mtp_valid, s);
+touch:
+    s->used = ++e->psnap_clock;
+}
+
+// Resume at the end of a snapshot. The attention entries are copied back unless the cache still holds them (`keep`:
+// tokens the cache shares with the prompt).
+static void psnap_restore(inz_engine *e, q_psnap *s, int keep) {
+    rec_copy(&e->st, &s->rec);
+    memcpy(e->x_last, s->x, sizeof(float) * Q_HCW);
+    if (keep < s->n) {
+        psnap_kv(e, s, false);
+        memcpy(e->hist, s->tok, sizeof(int32_t) * (size_t)s->n);
+    }
+    e->n_past = s->n;
+    e->mtp_valid = s->mtp_valid;
+    e->ck_pos = e->cm_pos = -1;  // the checkpoints belong to the sequence just replaced
+    s->used = ++e->psnap_clock;
+    s->hits++;
+}
+
 static void state_alloc(inz_engine *e) {
     q_state *st = &e->st;
     const size_t ctx = (size_t)e->ctx;
@@ -438,11 +539,17 @@ static void state_alloc(inz_engine *e) {
     rec_alloc(&e->ck);
     for (int i = 0; i < Q_SPEC_MAX; i++) rec_alloc(&e->snap[i]);
     e->ck_x = inz_aligned(64, sizeof(float) * Q_HCW);
+    rec_alloc(&e->cm);
+    e->cm_x = inz_aligned(64, sizeof(float) * Q_HCW);
+    e->cm_pos = -1;
     e->x_last = inz_aligned(64, sizeof(float) * Q_HCW);
     e->Xm = inz_aligned(64, sizeof(float) * (size_t)Q_MAX_T * Q_HCW);
     e->ck_pos = -1;
     e->hist = inz_malloc(sizeof(int32_t) * ctx);
-    e->state_bytes = (2 + Q_SPEC_MAX) * (S_FLOATS + CONV_FLOATS + PLE_FLOATS) * 4 + (size_t)N_ATT * ctx * (2 * Q_KV * 2 + Q_IDX_HD * 4 + Q_IDX_HD);
+    e->n_psnap = e->opt.prefix_cache < 0 ? 0 : e->opt.prefix_cache > Q_PSNAP_MAX ? Q_PSNAP_MAX : e->opt.prefix_cache;
+    const size_t psnap_len = ctx < Q_PSNAP_LEN ? ctx : Q_PSNAP_LEN;
+    e->state_bytes = (3 + Q_SPEC_MAX + (size_t)e->n_psnap) * (S_FLOATS + CONV_FLOATS + PLE_FLOATS) * 4 +
+                     (size_t)N_ATT * (ctx + (size_t)e->n_psnap * psnap_len) * (2 * Q_KV * 2 + Q_IDX_HD * 4 + Q_IDX_HD);
 }
 
 static void state_free(inz_engine *e) {
@@ -455,10 +562,14 @@ static void state_free(inz_engine *e) {
     inz_munmap(st->bk, (size_t)N_ATT * (ctx / Q_IDX_BLOCK) * Q_IDX_HD * 4);
     rec_free(&e->ck);
     for (int i = 0; i < Q_SPEC_MAX; i++) rec_free(&e->snap[i]);
+    for (int i = 0; i < Q_PSNAP_MAX; i++) psnap_free(&e->psnap[i]);
     free(e->ck_x);
+    rec_free(&e->cm);
+    free(e->cm_x);
     free(e->x_last);
     free(e->Xm);
     free(e->hist);
+    free(e->tail_tok);
 }
 
 // The attention caches are positional (entries below a position stay valid when the sequence is rewound there);
@@ -469,12 +580,262 @@ static void checkpoint_save(inz_engine *e) {
     e->ck_pos = e->n_past;
 }
 
+// The same at the start of the prompt's last message. Agent harnesses rewrite a trailing status message every round
+// while the rest only grows: the next round resumes here instead of at the opening.
+static int last_message_start(const int32_t *prompt, int n_prompt) {
+    for (int i = n_prompt - 1, seen = 0; i >= 0; i--)
+        if (prompt[i] == Q_IM_START && seen++) return i;  // the last <|im_start|> opens the reply
+    return -1;
+}
+
+static void mark_save(inz_engine *e) {
+    rec_copy(&e->cm, &e->st);
+    memcpy(e->cm_x, e->x_last, sizeof(float) * Q_HCW);
+    e->cm_pos = e->n_past;
+}
+
+static void mark_restore(inz_engine *e) {
+    rec_copy(&e->st, &e->cm);
+    memcpy(e->x_last, e->cm_x, sizeof(float) * Q_HCW);
+    e->n_past = e->cm_pos;
+    if (e->mtp_valid > e->cm_pos - 1) e->mtp_valid = e->cm_pos > 0 ? e->cm_pos - 1 : 0;
+}
+
 static void checkpoint_restore(inz_engine *e) {
     rec_copy(&e->st, &e->ck);
     memcpy(e->x_last, e->ck_x, sizeof(float) * Q_HCW);
     e->n_past = e->ck_pos;
     // MTP slot p needs the token at p + 1: slots from ck_pos - 1 on are recomputed
     if (e->mtp_valid > e->ck_pos - 1) e->mtp_valid = e->ck_pos > 0 ? e->ck_pos - 1 : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* States on disk                                                      */
+/* ------------------------------------------------------------------ */
+
+// Reading a prompt is the slow part of a request, and a state is only as good as the engine's memory of it: a
+// restart, or a second conversation, loses it and the prompt is read again. So states are also kept as files:
+//   - every prompt opening saved in RAM (the system block with the tools);
+//   - the conversation the engine is about to leave for another one, or holds when it stops, at the start of its
+//     last message. A harness that sends a growing conversation with a short changing message at the end then
+//     resumes exactly there.
+// A request that cannot continue from RAM takes the longest file that is a prefix of its prompt. Files are found by
+// the hash of their tokens and checked token by token when loaded; they belong to one model file.
+#define DSNAP_MAGIC 0x3150414e535a4e49ull  // "INZSNAP1"
+
+typedef struct {
+    uint64_t magic, model_size, s_floats, conv_floats, ple_floats;
+    uint32_t n, n_att, kv, idx_hd, idx_block, hcw;
+    int32_t mtp_valid;
+} dsnap_head;
+
+static uint64_t tok_hash(uint64_t h, const int32_t *t, int from, int to) {
+    for (int i = from; i < to; i++) { h ^= (uint32_t)t[i]; h *= 1099511628211ull; h ^= h >> 29; }
+    return h;
+}
+#define TOK_HASH0 1469598103934665603ull
+
+static void dsnap_path(const inz_engine *e, const q_dsnap *d, char *out, size_t cap) {
+    snprintf(out, cap, "%s/%016llx-%d.snap", e->state_dir, (unsigned long long)d->hash, d->n);
+}
+
+static void dsnap_head_fill(const inz_engine *e, dsnap_head *h, int n, int mtp_valid) {
+    memset(h, 0, sizeof(*h));
+    h->magic = DSNAP_MAGIC; h->model_size = e->g->size;
+    h->s_floats = S_FLOATS; h->conv_floats = CONV_FLOATS; h->ple_floats = PLE_FLOATS;
+    h->n = (uint32_t)n; h->n_att = N_ATT; h->kv = Q_KV; h->idx_hd = Q_IDX_HD; h->idx_block = Q_IDX_BLOCK; h->hcw = Q_HCW;
+    h->mtp_valid = mtp_valid;
+}
+
+static void dsnap_init(inz_engine *e) {
+    const char *opt = e->opt.state_dir;
+    e->state_dir[0] = 0;
+    if (!opt || !*opt || !strcmp(opt, "off") || e->opt.state_space_gb <= 0) return;
+    if (!strcmp(opt, "auto")) {
+        const char *home = getenv("HOME");
+        if (!home) return;
+        char dir[600];
+        snprintf(dir, sizeof(dir), "%s/.cache/inferenz", home);
+        mkdir(dir, 0755);
+        const char *base = strrchr(e->opt.model_path, '/');
+        base = base ? base + 1 : e->opt.model_path;
+        snprintf(e->state_dir, sizeof(e->state_dir), "%s/state", dir);
+        mkdir(e->state_dir, 0755);
+        snprintf(e->state_dir, sizeof(e->state_dir), "%s/state/%.200s.%llu", dir, base, (unsigned long long)e->g->size);
+    } else snprintf(e->state_dir, sizeof(e->state_dir), "%s", opt);
+    mkdir(e->state_dir, 0755);
+    DIR *d = opendir(e->state_dir);
+    if (!d) { LOGI("states on disk: cannot open %s, off", e->state_dir); e->state_dir[0] = 0; return; }
+    for (struct dirent *de; (de = readdir(d)) && e->n_dsnap < Q_DSNAP_MAX;) {
+        unsigned long long h;
+        int n, used = 0;
+        if (sscanf(de->d_name, "%16llx-%d.snap%n", &h, &n, &used) != 2 || de->d_name[used] || n <= 0) continue;
+        q_dsnap *s = &e->dsnap[e->n_dsnap];
+        s->hash = h; s->n = n;
+        char path[1024];
+        dsnap_path(e, s, path, sizeof(path));
+        struct stat st;
+        if (stat(path, &st) != 0) continue;
+        s->bytes = (uint64_t)st.st_size; s->used = (int64_t)st.st_mtime;
+        e->n_dsnap++;
+    }
+    closedir(d);
+    LOGI("states on disk: %d in %s", e->n_dsnap, e->state_dir);
+}
+
+// delete the least recently used files until the rest fits the budget; `keep` is never deleted
+static void dsnap_trim(inz_engine *e, const q_dsnap *keep) {
+    const uint64_t budget = (uint64_t)(e->opt.state_space_gb * (double)(1ull << 30));
+    for (;;) {
+        uint64_t total = 0;
+        int old = -1;
+        for (int i = 0; i < e->n_dsnap; i++) {
+            total += e->dsnap[i].bytes;
+            if (&e->dsnap[i] != keep && (old < 0 || e->dsnap[i].used < e->dsnap[old].used)) old = i;
+        }
+        if ((total <= budget && e->n_dsnap < Q_DSNAP_MAX) || old < 0) return;
+        char path[1024];
+        dsnap_path(e, &e->dsnap[old], path, sizeof(path));
+        unlink(path);
+        const bool moved = keep == &e->dsnap[e->n_dsnap - 1];
+        e->dsnap[old] = e->dsnap[--e->n_dsnap];
+        if (moved) keep = &e->dsnap[old];
+    }
+}
+
+static bool write_all(int fd, const void *p, size_t n) {
+    const char *b = p;
+    while (n) {
+        const ssize_t w = write(fd, b, n > (1u << 30) ? (1u << 30) : n);
+        if (w <= 0) return false;
+        b += w; n -= (size_t)w;
+    }
+    return true;
+}
+
+static bool read_all(int fd, void *p, size_t n) {
+    char *b = p;
+    while (n) {
+        const ssize_t r = read(fd, b, n > (1u << 30) ? (1u << 30) : n);
+        if (r <= 0) return false;
+        b += r; n -= (size_t)r;
+    }
+    return true;
+}
+
+// Write the state at position n of tokens tok: recurrent state rec, residual x, and the attention entries [0, n),
+// which the live caches hold (kv == NULL) or a RAM snapshot does (its arrays, rows of n).
+static void dsnap_write(inz_engine *e, const int32_t *tok, int n, const q_state *rec, const float *x, int mtp_valid,
+                        const q_psnap *kv) {
+    if (!e->state_dir[0] || n < Q_PSNAP_MIN) return;
+    const uint64_t hash = tok_hash(TOK_HASH0, tok, 0, n);
+    for (int i = 0; i < e->n_dsnap; i++)
+        if (e->dsnap[i].hash == hash && e->dsnap[i].n == n) { e->dsnap[i].used = (int64_t)time(NULL); return; }
+    if (e->n_dsnap == Q_DSNAP_MAX) dsnap_trim(e, NULL);
+    if (e->n_dsnap == Q_DSNAP_MAX) return;
+    const double t0 = inz_now();
+    q_dsnap d = {.hash = hash, .n = n};
+    char path[1024], tmp[1040];
+    dsnap_path(e, &d, path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    dsnap_head h;
+    dsnap_head_fill(e, &h, n, mtp_valid);
+    const size_t nn = (size_t)n, ctx = (size_t)e->ctx, nb = nn / Q_IDX_BLOCK, cb = ctx / Q_IDX_BLOCK;
+    bool ok = write_all(fd, &h, sizeof(h)) && write_all(fd, tok, sizeof(int32_t) * nn) &&
+              write_all(fd, x, sizeof(float) * Q_HCW) && write_all(fd, rec->S, S_FLOATS * 4) &&
+              write_all(fd, rec->conv, CONV_FLOATS * 4) && write_all(fd, rec->ple_conv, PLE_FLOATS * 4);
+    for (size_t a = 0; ok && a < N_ATT; a++) {
+        const uint16_t *k = kv ? kv->k + a * nn * Q_KV : e->st.k + a * ctx * Q_KV;
+        const uint16_t *v = kv ? kv->v + a * nn * Q_KV : e->st.v + a * ctx * Q_KV;
+        const float *ik = kv ? kv->ik + a * nn * Q_IDX_HD : e->st.ik + a * ctx * Q_IDX_HD;
+        const float *bk = kv ? kv->bk + a * nb * Q_IDX_HD : e->st.bk + a * cb * Q_IDX_HD;
+        ok = write_all(fd, k, sizeof(uint16_t) * nn * Q_KV) && write_all(fd, v, sizeof(uint16_t) * nn * Q_KV) &&
+             write_all(fd, ik, sizeof(float) * nn * Q_IDX_HD) && write_all(fd, bk, sizeof(float) * nb * Q_IDX_HD);
+    }
+    struct stat st;
+    ok = ok && fstat(fd, &st) == 0;
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return; }
+    d.bytes = (uint64_t)st.st_size; d.used = (int64_t)time(NULL);
+    e->dsnap[e->n_dsnap++] = d;
+    e->dsnap_saved++;
+    LOGI("state saved: %d tokens, %.0f MB, %.1f s", n, (double)d.bytes / 1e6, inz_now() - t0);
+    dsnap_trim(e, &e->dsnap[e->n_dsnap - 1]);
+}
+
+// The conversation the engine holds, at the start of its last message. Called before the state is replaced.
+static void dsnap_save_mark(inz_engine *e) {
+    if (!e->state_dir[0] || e->cm_pos < Q_PSNAP_MIN || e->cm_pos > e->n_past) return;
+    int mv = e->mtp_valid;
+    if (use_mtp(e)) {
+        if (mv < e->cm_pos - 1) return;      // MTP cache incomplete: a restore would turn MTP off
+        mv = e->cm_pos - 1;
+    }
+    dsnap_write(e, e->hist, e->cm_pos, &e->cm, e->cm_x, mv, NULL);
+}
+
+// Load the longest saved state that is a prefix of the prompt, longer than `beyond` tokens and leaving the last
+// token to evaluate. Returns a snapshot to restore and free, or NULL.
+static q_psnap *dsnap_find(inz_engine *e, const int32_t *prompt, int n_prompt, int beyond) {
+    if (!e->n_dsnap) return NULL;
+    for (;;) {
+        // candidates from the longest down; hash the prompt once per candidate length (few files)
+        int best = -1;
+        for (int i = 0; i < e->n_dsnap; i++) {
+            const q_dsnap *d = &e->dsnap[i];
+            if (d->n <= beyond || d->n >= n_prompt || d->n > e->ctx) continue;
+            if (best >= 0 && d->n <= e->dsnap[best].n) continue;
+            if (tok_hash(TOK_HASH0, prompt, 0, d->n) == d->hash) best = i;
+        }
+        if (best < 0) return NULL;
+        q_dsnap *d = &e->dsnap[best];
+        const double t0 = inz_now();
+        char path[1024];
+        dsnap_path(e, d, path, sizeof(path));
+        const int fd = open(path, O_RDONLY);
+        dsnap_head h, want;
+        dsnap_head_fill(e, &want, d->n, 0);
+        q_psnap *s = NULL;
+        bool ok = fd >= 0 && read_all(fd, &h, sizeof(h));
+        want.mtp_valid = h.mtp_valid;
+        ok = ok && !memcmp(&h, &want, sizeof(h));
+        if (ok && use_mtp(e) && h.mtp_valid != d->n - 1) ok = false;
+        if (ok) {
+            const size_t nn = (size_t)d->n, nb = nn / Q_IDX_BLOCK;
+            s = inz_calloc(1, sizeof(*s));
+            s->n = d->n; s->mtp_valid = h.mtp_valid;
+            s->tok = inz_malloc(sizeof(int32_t) * nn);
+            rec_alloc(&s->rec);
+            s->x = inz_malloc(sizeof(float) * Q_HCW);
+            s->k = inz_malloc(sizeof(uint16_t) * N_ATT * nn * Q_KV);
+            s->v = inz_malloc(sizeof(uint16_t) * N_ATT * nn * Q_KV);
+            s->ik = inz_malloc(sizeof(float) * N_ATT * nn * Q_IDX_HD);
+            s->bk = inz_malloc(sizeof(float) * N_ATT * (nb + 1) * Q_IDX_HD);
+            ok = read_all(fd, s->tok, sizeof(int32_t) * nn) && !memcmp(s->tok, prompt, sizeof(int32_t) * nn) &&
+                 read_all(fd, s->x, sizeof(float) * Q_HCW) && read_all(fd, s->rec.S, S_FLOATS * 4) &&
+                 read_all(fd, s->rec.conv, CONV_FLOATS * 4) && read_all(fd, s->rec.ple_conv, PLE_FLOATS * 4);
+            for (size_t a = 0; ok && a < N_ATT; a++)
+                ok = read_all(fd, s->k + a * nn * Q_KV, sizeof(uint16_t) * nn * Q_KV) &&
+                     read_all(fd, s->v + a * nn * Q_KV, sizeof(uint16_t) * nn * Q_KV) &&
+                     read_all(fd, s->ik + a * nn * Q_IDX_HD, sizeof(float) * nn * Q_IDX_HD) &&
+                     read_all(fd, s->bk + a * nb * Q_IDX_HD, sizeof(float) * nb * Q_IDX_HD);
+        }
+        if (fd >= 0) close(fd);
+        if (ok) {
+            d->used = (int64_t)time(NULL);
+            utimensat(AT_FDCWD, path, NULL, 0);
+            e->dsnap_loaded++;
+            e->dsnap_tokens += (uint64_t)d->n;
+            LOGI("state restored from disk: %d tokens, %.1f s", d->n, inz_now() - t0);
+            return s;
+        }
+        // unusable (another build, a damaged file, a hash collision): drop it and try the next
+        if (s) { psnap_free(s); free(s); }
+        unlink(path);
+        *d = e->dsnap[--e->n_dsnap];
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -538,6 +899,8 @@ inz_engine *engine_open(const inz_opts *o, char *err, size_t errlen) {
     }
     // state pages are touched lazily; budget the full context so the cache never starves long chats
     setup_experts(e, e->state_bytes + (2ull << 30) + (e->imx_path ? (uint64_t)Q_N_LAYER * Q_N_EXPERT * (Q_H + Q_FF) * 8 : 0));
+    dsnap_init(e);
+    e->tail_at = e->ahead_from = -1;
     e->t_loaded = inz_now();
     e->state = "idle";
     return e;
@@ -546,6 +909,7 @@ inz_engine *engine_open(const inz_opts *o, char *err, size_t errlen) {
 void engine_close(inz_engine *e) {
     if (!e) return;
     if (e->imx_path) q_imx_write(e);
+    dsnap_save_mark(e);  // the conversation in progress survives a restart
     if (e->ec && e->opt.hotlist && ec_save_scores(e->ec, e->opt.hotlist)) LOGI("expert scores saved to %s", e->opt.hotlist);
     ec_close(e->ec);
     q_scratch_free(e);
@@ -650,11 +1014,39 @@ int engine_generate(inz_engine *e, const int32_t *prompt, int n_prompt, const ge
     g_diag.requests++;
     diag_request_start();
     // reuse the longest common prefix: continue the current state when it is a prefix of the prompt, else rewind
-    // to the checkpoint when that lies inside the common part, else start over
+    // to the furthest saved state inside the common part (the checkpoint before the last token, the one at the
+    // start of the last message) or to a saved opening; else start over
     int keep = 0;
     while (keep < e->n_past && keep < n_prompt && e->hist[keep] == prompt[keep]) keep++;
-    if (!(keep == e->n_past && keep < n_prompt)) {
-        if (e->ck_pos >= 0 && e->ck_pos <= keep && e->ck_pos < n_prompt) checkpoint_restore(e);
+    const bool cont = keep == e->n_past && keep < n_prompt;
+    const bool ck_ok = e->ck_pos >= 0 && e->ck_pos <= keep && e->ck_pos < n_prompt;
+    const bool cm_ok = e->cm_pos > 0 && e->cm_pos <= keep && e->cm_pos < n_prompt;
+    int resume = cont ? e->n_past : 0;
+    if (!cont && ck_ok) resume = e->ck_pos;
+    if (!cont && cm_ok && e->cm_pos > resume) resume = e->cm_pos;
+    // what did this client do with the last message of its previous prompt: resend it, or replace it?
+    if (e->tail_at > 0 && e->tail_n > 0 && keep >= e->tail_at) {
+        e->tail_replaced = !(n_prompt >= e->tail_at + e->tail_n &&
+                             !memcmp(prompt + e->tail_at, e->tail_tok, sizeof(int32_t) * (size_t)e->tail_n));
+        e->tail_known = true;
+    }
+    if (e->ahead_from >= 0) {            // the engine read ahead while idle: was it right?
+        if (cont) { e->ahead_hits++; e->ahead_used += (uint64_t)(e->ahead_to - e->ahead_from); res->realigned = e->ahead_to - e->ahead_from; }
+        e->ahead_from = -1;
+    }
+    res->seq = ++e->seq;
+    q_psnap *ps = psnap_find(e, prompt, n_prompt);
+    // leaving a conversation for another one: keep where it stood, then look on disk for the new one's state
+    if (e->cm_pos > 0 && keep < e->cm_pos) dsnap_save_mark(e);
+    q_psnap *ds = cont && e->n_past > 0 ? NULL : dsnap_find(e, prompt, n_prompt, ps && ps->n > resume ? ps->n : resume);
+    if (ds) {
+        psnap_restore(e, ds, keep);
+        psnap_free(ds);
+        free(ds);
+    } else if (ps && ps->n > resume) psnap_restore(e, ps, keep);
+    else if (!cont) {
+        if (resume > 0 && resume == e->cm_pos && cm_ok) mark_restore(e);
+        else if (ck_ok) checkpoint_restore(e);
         else q_state_reset(e);
     }
     if (use_mtp(e) && e->n_past > 0 && e->mtp_valid != e->n_past - 1) q_state_reset(e);  // regain the MTP cache
@@ -666,6 +1058,29 @@ int engine_generate(inz_engine *e, const int32_t *prompt, int n_prompt, const ge
     float *logits = inz_malloc(sizeof(float) * (size_t)(Q_SPEC_MAX + 1) * Q_VOCAB);
     float *qlog = inz_malloc(sizeof(float) * (size_t)Q_SPEC_MAX * Q_VOCAB);
     float *pd = inz_calloc(Q_VOCAB, sizeof(float)), *qd = inz_calloc((size_t)Q_SPEC_MAX * Q_VOCAB, sizeof(float));
+    const int opening = psnap_boundary(e, prompt, n_prompt);
+    if (opening > e->n_past && opening < n_prompt) {  // the opening ends inside the part to evaluate: save it there
+        prefill(e, prompt, e->n_past, opening);
+        psnap_save(e, prompt);
+    }
+    const int last_msg = last_message_start(prompt, n_prompt);
+    if (last_msg > e->n_past && last_msg < n_prompt) {
+        prefill(e, prompt, e->n_past, last_msg);
+        mark_save(e);
+    }
+    // remember the last message, to see what the next request does with it
+    e->tail_at = -1;
+    if (last_msg > 0 && last_msg == e->cm_pos) {
+        int gs = n_prompt - 1;
+        while (gs > last_msg && prompt[gs] != Q_IM_START) gs--;   // the reply's own <|im_start|>
+        if (gs > last_msg) {
+            free(e->tail_tok);
+            e->tail_n = gs - last_msg;
+            e->tail_tok = inz_malloc(sizeof(int32_t) * (size_t)e->tail_n);
+            memcpy(e->tail_tok, prompt + last_msg, sizeof(int32_t) * (size_t)e->tail_n);
+            e->tail_at = last_msg;
+        }
+    }
     prefill(e, prompt, e->n_past, n_prompt - 1);
     checkpoint_save(e);
     int rows[Q_SPEC_MAX + 1] = {0, 1, 2, 3};
@@ -813,7 +1228,7 @@ float *engine_eval_logits_ex(inz_engine *e, const int32_t *tokens, int n, int la
     const int from = n - last;
     float *out = inz_malloc(sizeof(float) * (size_t)last * Q_VOCAB);
     q_state_reset(e);
-    e->ck_pos = -1;
+    e->ck_pos = e->cm_pos = -1;
     e->mtp_valid = -1;  // evaluation does not maintain the MTP cache
     int rows[Q_MAX_T];
     for (int done = 0; done < n;) {
@@ -841,7 +1256,7 @@ float *engine_eval_snapshots(inz_engine *e, const int32_t *tokens, int n, int la
     float *out = inz_malloc(sizeof(float) * (size_t)last * Q_VOCAB);
     float *lg = inz_malloc(sizeof(float) * 3 * Q_VOCAB);
     q_state_reset(e);
-    e->ck_pos = -1;
+    e->ck_pos = e->cm_pos = -1;
     e->mtp_valid = -1;
     prefill(e, tokens, 0, from);
     const int rows[3] = {0, 1, 2};
@@ -864,6 +1279,27 @@ float *engine_eval_snapshots(inz_engine *e, const int32_t *tokens, int n, int la
 
 float *engine_eval_logits(inz_engine *e, const int32_t *tokens, int n) { return engine_eval_logits_ex(e, tokens, n, 0, false); }
 
+void engine_realign(inz_engine *e, uint64_t seq, const int32_t *reply, int n_reply) {
+    if (!e->opt.read_ahead || seq != e->seq || !e->tail_known || e->tail_at <= 0 || e->tail_at != e->cm_pos || n_reply <= 0) return;
+    if (use_mtp(e) && e->mtp_valid < e->cm_pos - 1) return;      // a restore would turn MTP off
+    const int keep_tail = e->tail_replaced ? 0 : e->tail_n, n = keep_tail + n_reply, at = e->cm_pos;
+    if (at + n >= e->ctx - 16) return;
+    int32_t *seqv = inz_malloc(sizeof(int32_t) * (size_t)(at + n));
+    if (keep_tail) memcpy(seqv + at, e->tail_tok, sizeof(int32_t) * (size_t)keep_tail);
+    memcpy(seqv + at + keep_tail, reply, sizeof(int32_t) * (size_t)n_reply);
+    const double t0 = inz_now();
+    mark_restore(e);
+    e->ck_pos = -1;          // the attention entries after the mark are about to be replaced
+    e->state = "prefill";
+    diag_set_phase(PH_PREFILL);
+    prefill(e, seqv, at, at + n);
+    e->state = "idle";
+    free(seqv);
+    e->ahead_from = at; e->ahead_to = at + n;
+    e->ahead_runs++; e->ahead_tokens += (uint64_t)n;
+    LOGI("read ahead while idle: %d tokens in %.1f s", n, inz_now() - t0);
+}
+
 /* ------------------------------------------------------------------ */
 /* Diagnostics snapshot                                                */
 /* ------------------------------------------------------------------ */
@@ -878,6 +1314,31 @@ void engine_diag_json(inz_engine *e, jw *w) {
     jw_kint(w, "n_past", e->n_past);
     jw_kint(w, "ctx", e->ctx);
     jw_kint(w, "checkpoint", e->ck_pos);
+    jw_kint(w, "message_checkpoint", e->cm_pos);
+    jw_key(w, "prefix_cache");
+    jw_arr(w);
+    for (int i = 0; i < e->n_psnap; i++) {
+        if (!e->psnap[i].n) continue;
+        jw_obj(w);
+        jw_kint(w, "tokens", e->psnap[i].n);
+        jw_kint(w, "hits", (int64_t)e->psnap[i].hits);
+        jw_obj_end(w);
+    }
+    jw_arr_end(w);
+    jw_key(w, "read_ahead");
+    jw_obj(w);
+    jw_kint(w, "runs", (int64_t)e->ahead_runs);
+    jw_kint(w, "used", (int64_t)e->ahead_hits);
+    jw_kint(w, "tokens", (int64_t)e->ahead_tokens);
+    jw_kint(w, "tokens_used", (int64_t)e->ahead_used);
+    jw_obj_end(w);
+    jw_key(w, "disk_states");
+    jw_obj(w);
+    jw_kint(w, "files", e->n_dsnap);
+    jw_kint(w, "saved", (int64_t)e->dsnap_saved);
+    jw_kint(w, "restored", (int64_t)e->dsnap_loaded);
+    jw_kint(w, "tokens_skipped", (int64_t)e->dsnap_tokens);
+    jw_obj_end(w);
     jw_key(w, "diag");
     diag_write_json(w);
     if (e->ec) {
