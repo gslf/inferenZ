@@ -75,6 +75,8 @@ static bool check_auth(http_req *r, http_conn *c) {
 
 /* ---------------- generation plumbing ---------------- */
 
+#define TOOL_STREAM_MAX 32
+
 typedef struct {
     http_conn *c;
     tokenizer *tok;
@@ -92,6 +94,9 @@ typedef struct {
     bool client_gone;
     size_t emitted_content;   // bytes of content already sent (for stop-string holdback)
     int ntok;
+    // tool calls already streamed: which were announced, and how much of each one's arguments was sent
+    bool call_sent[TOOL_STREAM_MAX];
+    size_t args_sent[TOOL_STREAM_MAX];
 } gen_ctx;
 
 static void append(char **b, size_t *n, size_t *cap, const char *p, size_t k) {
@@ -139,6 +144,41 @@ static void sse_chunk(gen_ctx *g, const char *reasoning, size_t nr, const char *
     jw_free(&w);
 }
 
+// Send what is new of the tool calls: a call's id and name when it starts, then its arguments as they grow, the way
+// OpenAI streams them. `calls` is the array from chat_parser_calls_so_far, or the finished one; each time it holds
+// what was sent before and more, so a client that joins the pieces gets the finished call.
+static void stream_calls(gen_ctx *g, const char *calls) {
+    char err[64];
+    jval *arr = calls ? json_parse(calls, strlen(calls), err, sizeof(err)) : NULL;
+    int i = 0;
+    for (const jval *c = arr && arr->type == JARR ? arr->child : NULL; c && i < TOOL_STREAM_MAX; c = c->next, i++) {
+        const char *args = json_str(json_path(c, "function.arguments"), "");
+        const size_t n = strlen(args);
+        if (g->call_sent[i] && n <= g->args_sent[i]) continue;
+        jw w;
+        jw_init(&w);
+        jw_arr(&w);
+        jw_obj(&w);
+        jw_kint(&w, "index", i);
+        if (!g->call_sent[i]) {
+            jw_kstr(&w, "id", json_str(json_get(c, "id"), ""));
+            jw_kstr(&w, "type", "function");
+        }
+        jw_key(&w, "function");
+        jw_obj(&w);
+        if (!g->call_sent[i]) jw_kstr(&w, "name", json_str(json_path(c, "function.name"), ""));
+        jw_kstr(&w, "arguments", n > g->args_sent[i] ? args + g->args_sent[i] : "");
+        jw_obj_end(&w);
+        jw_obj_end(&w);
+        jw_arr_end(&w);
+        sse_chunk(g, NULL, 0, NULL, 0, w.buf, NULL);
+        jw_free(&w);
+        g->call_sent[i] = true;
+        if (n > g->args_sent[i]) g->args_sent[i] = n;
+    }
+    json_free(arr);
+}
+
 static void content_delta(gen_ctx *g, bool final, const char **delta, size_t *n) {
     char *text = g->chat ? g->cp.content : g->text;
     size_t *len = g->chat ? &g->cp.content_len : &g->text_len;
@@ -183,6 +223,11 @@ static bool on_token(void *ud, int token) {
         chat_parser_feed(&g->cp, buf, n, &dr, &nr, &dc, &nc);
         content_delta(g, false, &dc, &nc);
         if (g->stream && (nr || nc)) sse_chunk(g, dr, nr, dc, nc, NULL, NULL);
+        if (g->stream && g->cp.phase == CP_TOOL) {   // a call is being written: show it growing
+            char *calls = chat_parser_calls_so_far(&g->cp);
+            stream_calls(g, calls);
+            free(calls);
+        }
     } else {
         append(&g->text, &g->text_len, &g->text_cap, buf, n);
         const char *dc;
@@ -336,12 +381,16 @@ static void handle_completion(http_req *r, http_conn *c, bool chat) {
     }
     content_delta(&g, true, &dc, &nc);
     if (g.stopped_by_string) { free(tool_calls); tool_calls = NULL; }
+    // A call that ran into max_tokens stops in the middle of its arguments. It is not a call to run: the reply
+    // ends as "length", like any other reply cut there.
+    if (tool_calls && res.finish_reason && !strcmp(res.finish_reason, "length")) { free(tool_calls); tool_calls = NULL; }
     const char *finish = g.stopped_by_string ? "stop" : tool_calls ? "tool_calls" : res.finish_reason ? res.finish_reason : "stop";
     if (rc != 0 && !g.client_gone) {
         if (g.stream) http_sse_data(c, "{\"error\":{\"message\":\"generation failed\"}}");
         else send_error(c, 500, "generation failed");
     } else if (g.stream) {
-        if (nr || nc || tool_calls) sse_chunk(&g, dr, nr, dc, nc, tool_calls, NULL);
+        if (nr || nc) sse_chunk(&g, dr, nr, dc, nc, NULL, NULL);
+        stream_calls(&g, tool_calls);   // the rest of the calls already shown, and any not shown yet
         // final chunk with finish reason, usage and timings
         jw w;
         jw_init(&w);

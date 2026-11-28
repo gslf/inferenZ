@@ -317,6 +317,7 @@ void chat_parser_init(chat_parser *p, bool thinking, const jval *tools) {
     memset(p, 0, sizeof(*p));
     p->phase = thinking ? CP_THINK : CP_CONTENT;
     p->tools = tools;
+    p->call_seed = (unsigned)(inz_now_ns() & 0xffffffff);
 }
 
 void chat_parser_free(chat_parser *p) {
@@ -478,11 +479,15 @@ static void put_value(sbuf *out, const char *v, size_t n, const char *type) {
     py_json_str(out, v, n);
 }
 
-char *chat_parser_finish(chat_parser *p, const char **dr, size_t *nr, const char **dc, size_t *nc) {
-    size_t r0, c0;
-    advance(p, true, &r0, nr, &c0, nc);
-    *dr = p->reasoning ? p->reasoning + r0 : "";
-    *dc = p->content ? p->content + c0 : "";
+// The end of a string value that is still being written is held back: it may turn out to be the newline and the
+// "</parameter>" that close it.
+#define VALUE_HOLD 16
+
+// The calls in tool_raw as an OpenAI tool_calls array. `partial` renders them while the model is still writing:
+// only what can no longer change. For each call that is the same text the finished call starts with, so a client
+// may be sent the difference as it grows. A call appears once its name is complete; a string value grows as it is
+// written; a value of another type appears when it is closed, because its JSON form is not known before.
+static char *render_calls(chat_parser *p, bool partial) {
     if (!p->tool_len) return NULL;
     // tool_raw: <tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n</tool_call> ...
     sbuf out = {0};
@@ -500,6 +505,7 @@ char *chat_parser_finish(chat_parser *p, const char **dr, size_t *nr, const char
         const jval *props = tool_properties(p->tools, name, nl);
         const char *body = gt + 1;
         const char *fend = memstr(body, (size_t)(end - body), "</function>");
+        const bool open_call = partial && !fend;   // the model is still inside this call
         if (!fend) fend = end;
         sbuf args = {0};
         sb_puts(&args, "{");
@@ -512,21 +518,33 @@ char *chat_parser_finish(chat_parser *p, const char **dr, size_t *nr, const char
             if (!pg) break;
             const char *v = pg + 1;
             const char *ve = memstr(v, (size_t)(fend - v), "</parameter>");
+            const bool open_value = open_call && !ve;
             if (!ve) ve = fend;
-            if (!first) sb_puts(&args, ", ");
-            first = false;
             size_t pl = (size_t)(pg - pn);
             const char *pfixed = props ? nearest_name(props->child, true, pn, pl) : NULL;
             if (pfixed) { pn = pfixed; pl = strlen(pfixed); }
+            const char *type = param_type(p->tools, name, nl, pn, pl);
+            if (open_value && !(type && !strcmp(type, "string"))) break;
+            if (!first) sb_puts(&args, ", ");
+            first = false;
             py_json_str(&args, pn, pl);
             sb_puts(&args, ": ");
-            put_value(&args, v, (size_t)(ve - v), param_type(p->tools, name, nl, pn, pl));
+            if (open_value) {
+                size_t n = (size_t)(ve - v);
+                if (n && v[0] == '\n') { v++; n--; }
+                n = n > VALUE_HOLD ? n - VALUE_HOLD : 0;
+                while (n && ((unsigned char)v[n] & 0xC0) == 0x80) n--;   // not inside a character
+                py_json_str(&args, v, n);
+                args.b[--args.n] = 0;   // the string is not closed yet
+                break;
+            }
+            put_value(&args, v, (size_t)(ve - v), type);
             q = ve < fend ? ve + strlen("</parameter>") : fend;
         }
-        sb_puts(&args, "}");
+        if (!open_call) sb_puts(&args, "}");
         char head[160];
         snprintf(head, sizeof(head), "%s{\"index\": %d, \"id\": \"call_%d_%08x\", \"type\": \"function\", \"function\": {\"name\": ",
-                 idx ? ", " : "", idx, idx, (unsigned)(inz_now_ns() & 0xffffffff));
+                 idx ? ", " : "", idx, idx, p->call_seed);
         sb_puts(&out, head);
         py_json_str(&out, name, nl);
         sb_puts(&out, ", \"arguments\": ");
@@ -534,9 +552,20 @@ char *chat_parser_finish(chat_parser *p, const char **dr, size_t *nr, const char
         sb_puts(&out, "}}");
         free(args.b);
         idx++;
+        if (open_call) break;
         s = fend < end ? fend + strlen("</function>") : end;
     }
     sb_puts(&out, "]");
     if (idx == 0) { free(out.b); return NULL; }
     return out.b;
+}
+
+char *chat_parser_calls_so_far(chat_parser *p) { return render_calls(p, true); }
+
+char *chat_parser_finish(chat_parser *p, const char **dr, size_t *nr, const char **dc, size_t *nc) {
+    size_t r0, c0;
+    advance(p, true, &r0, nr, &c0, nc);
+    *dr = p->reasoning ? p->reasoning + r0 : "";
+    *dc = p->content ? p->content + c0 : "";
+    return render_calls(p, false);
 }
