@@ -34,6 +34,20 @@ The peak is measured at startup with the engine's own pinned thread pool (768 Mi
 - A decode stage near 100% roofline is done: only fewer bytes can help.
 - A stage at 60% is compute or latency bound, and its kernel is the work item.
 
+### CPU and CUDA
+
+During generation, `decode_backend` reports `calibrating`, `cpu` or `hybrid` for the configured speculative draft count. The calibration log reports milliseconds per full step. The diagnostic counters describe work since engine startup.
+
+| Field | Meaning |
+| --- | --- |
+| `cuda_projections` | Number of active output heads, including the optional exact F16 candidate scorer |
+| `cuda_attention_calls` | Completed GPU attention projection calls. A fused input projection counts once per batch |
+| `cuda_expert_routes`, `cpu_expert_routes` | Completed routed expert assignments, each counted per token |
+| `cuda_shared_routes` | Token assignments to a GPU shared expert |
+| `cuda_resident_experts` | Current count of routed experts with weights in VRAM |
+
+The expert GPU stage measures time the host spends submitting work and waiting for the result. CPU expert computation can overlap the device kernels. The expert-cache hit rate describes host-cache accesses. The LM head byte count includes weights processed on either backend. When the GPU handles a head, the bandwidth and CPU DRAM roofline ratio include work served from VRAM.
+
 ### Per layer
 Attention / experts / SSD-wait / other time for every layer. It also tracks the routing **adjacent-token overlap**, the fraction of a layer's experts reused by the next token, which bounds what any cache can do.
 

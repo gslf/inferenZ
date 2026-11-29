@@ -32,6 +32,7 @@ typedef enum {
     DG_DRAFT,           // DSpark drafter
     DG_VERIFY_EXTRA,    // speculative bookkeeping
     DG_OTHER,
+    DG_GPU_EXPERT,      // submit and unhidden GPU wait / result scatter
     DG_N_STAGES
 } diag_stage;
 

@@ -27,12 +27,15 @@ typedef struct { char name[48]; int cols; uint64_t n; double *acc; } imx_entry;
 // hyper-connection (gated residual) weights around one block
 typedef struct {
     const float *norm;       // (1 + w) folded, 4H
+    int gpu_id;
     lin down, up;            // 320 x 4H, 4H x 320
     const float *inject;     // 4 x 4H (NULL for the final mixer)
 } hcw;
 
 typedef struct {
     hcw ahc, mhc;
+    struct gpu_head *gpu_att_in, *gpu_att_out;
+    bool gpu_shared;
     // Gated DeltaNet
     lin dn_qkv, dn_z, dn_out;
     const float *dn_ab;      // [96][H]: a rows, then b rows
@@ -123,6 +126,20 @@ struct inz_engine {
     uint8_t *embed_hdr;
     lin head;                // exact head: in RAM, or (two-stage) only its geometry, rows read from the file
     lin head_screen;         // two-stage head: low-bit copy that scores the whole vocabulary
+    struct gpu_head *gpu_head, *gpu_candidates;
+    struct gpu_expert_cache *gpu_experts;
+    struct inz_gpu_route *expert_jobs;
+    struct gpu_prefill *gpu_prefill;
+    float *gpu_att_rows;
+    uint64_t gpu_att_calls;
+    uint64_t gpu_routes, cpu_routes, gpu_shared_routes;
+    bool cpu_decode_step, measuring_placement;
+    struct {
+        int steps;
+        bool decided, prefer_cpu;
+        int resident_at_decision;
+        double ms[2];
+    } placement[Q_SPEC_MAX + 1];
     bool two_stage;
     int head_fd;
     uint64_t head_off;       // file offset of the exact head's payload
@@ -207,6 +224,8 @@ bool q_bind_lin(lin *m, int type, int rows, int cols, const uint8_t *data);
 uint64_t q_lin_bytes(const lin *W);
 int q_imx_register(inz_engine *e, const char *name, int cols);
 void q_imx_write(inz_engine *e);
+void q_gpu_init(inz_engine *e);
+void q_gpu_close(inz_engine *e);
 void q_head(inz_engine *e, const hcw *mixer, const float *X, int n, const int *logits_rows, int n_logits, float *out_logits);
 void q_mtp_forward(inz_engine *e, const float *X, int ldx, const int32_t *next, int n, int p0, const int *logits_rows,
                    int n_logits, float *out_logits);

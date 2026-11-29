@@ -9,6 +9,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <stdlib.h>
+#ifdef _WIN32
+#include <malloc.h>
+#define inz_aligned_free _aligned_free
+#else
+#define inz_aligned_free free
+#endif
 
 #define INZ_VERSION "0.1.0"
 
@@ -39,13 +46,13 @@ void inz_die(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn
 
 void *inz_malloc(size_t n);
 void *inz_calloc(size_t n, size_t sz);
-void *inz_aligned(size_t align, size_t n);  // zeroed, huge-page advised for big sizes
+void *inz_aligned(size_t align, size_t n);  // zeroed; release with inz_aligned_free
 void *inz_mmap_anon(size_t n, bool huge);   // anonymous mapping (zeroed)
 void inz_munmap(void *p, size_t n);
 char *inz_read_file(const char *path, size_t *len);
 char *inz_strdup(const char *s);
-uint64_t inz_mem_available(void);           // bytes, from /proc/meminfo
-uint64_t inz_mem_total(void);               // bytes, from /proc/meminfo
+uint64_t inz_mem_available(void);           // bytes
+uint64_t inz_mem_total(void);               // bytes
 uint64_t inz_rss(void);                     // resident set size, bytes
 
 static inline float inz_bf16_to_f32(uint16_t h) {

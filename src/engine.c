@@ -8,10 +8,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <sys/utime.h>
+#else
 #include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
+#include "file_io.h"
+#include "gpu.h"
 
 #include "diag.h"
 #include "util.h"
@@ -34,17 +40,46 @@ void inz_opts_default(inz_opts *o) {
 }
 
 // Per-model warm-start file: scores of one model must never seed another one.
+static void cache_mkdir(const char *path) {
+#ifdef _WIN32
+    _mkdir(path);
+#else
+    mkdir(path, 0755);
+#endif
+}
+
+static bool cache_directory(char *out, size_t cap) {
+#ifdef _WIN32
+    const char *home = getenv("LOCALAPPDATA");
+    if (!home) return false;
+    snprintf(out, cap, "%s/inferenz", home);
+#else
+    const char *home = getenv("HOME");
+    if (!home) return false;
+    snprintf(out, cap, "%s/.cache", home);
+    cache_mkdir(out);
+    snprintf(out, cap, "%s/.cache/inferenz", home);
+#endif
+    cache_mkdir(out);
+    return true;
+}
+
+static const char *model_basename(const char *path) {
+    const char *base = strrchr(path, '/');
+#ifdef _WIN32
+    const char *back = strrchr(path, '\\');
+    if (back && (!base || back > base)) base = back;
+#endif
+    return base ? base + 1 : path;
+}
+
 static const char *hotlist_path(const char *opt, const char *model, uint64_t size) {
     static char hot[1024];
     if (!opt || !*opt || !strcmp(opt, "off")) return NULL;
     if (strcmp(opt, "auto")) return opt;
-    const char *home = getenv("HOME");
-    if (!home) return NULL;
-    snprintf(hot, sizeof(hot), "%s/.cache/inferenz", home);
-    mkdir(hot, 0755);
-    const char *base = strrchr(model, '/');
-    base = base ? base + 1 : model;
-    snprintf(hot, sizeof(hot), "%s/.cache/inferenz/%s.%llu.scores", home, base, (unsigned long long)size);
+    char dir[600];
+    if (!cache_directory(dir, sizeof(dir))) return NULL;
+    snprintf(hot, sizeof(hot), "%s/%s.%llu.scores", dir, model_basename(model), (unsigned long long)size);
     return hot;
 }
 
@@ -235,7 +270,7 @@ static void load_dense(inz_engine *e) {
     }
     e->dense_bytes = total;
     e->dense_mem = inz_mmap_anon(total, true);
-    int fd = open(g->path, O_RDONLY), ofd = g_ovr ? open(g_ovr->path, O_RDONLY) : -1;
+    int fd = open(g->path, O_RDONLY | INZ_BINARY), ofd = g_ovr ? open(g_ovr->path, O_RDONLY | INZ_BINARY) : -1;
     const double t0 = inz_now();
     for (int i = 0; i < d.n; i++) {
         const gguf_tensor *t = d.items[i].t;
@@ -244,15 +279,21 @@ static void load_dense(inz_engine *e) {
         const int sfd = ov ? ofd : fd;
         uint64_t foff = src->data_offset + t->offset, done = 0;
         while (done < t->nbytes) {
-            ssize_t r = pread(sfd, e->dense_mem + d.items[i].off + done, t->nbytes - done, (off_t)(foff + done));
+            ssize_t r = inz_pread(sfd, e->dense_mem + d.items[i].off + done, t->nbytes - done, (off_t)(foff + done));
             if (r <= 0) inz_die("model: read failed for %s", t->name);
             done += (uint64_t)r;
         }
+#ifndef _WIN32
         posix_fadvise(sfd, (off_t)foff, (off_t)t->nbytes, POSIX_FADV_DONTNEED);
+#endif
     }
     close(fd);
     if (ofd >= 0) close(ofd);
+#ifdef _WIN32
+    if (e->opt.mlock && !VirtualLock(e->dense_mem, total)) LOGI("VirtualLock of dense weights failed");
+#else
     if (e->opt.mlock && mlock(e->dense_mem, total) != 0) LOGI("mlock of dense weights failed (RLIMIT_MEMLOCK); continuing");
+#endif
     LOGI("dense weights: %.2f GiB loaded in %.1f s", total / 1073741824.0, inz_now() - t0);
 
     bind_hc(&d, &e->mixer, "mixer", false);
@@ -277,13 +318,13 @@ static void load_dense(inz_engine *e) {
         dlin(&d, &e->head_screen, "output_screen.weight", 0, Q_VOCAB, Q_H);
         const gguf_tensor *t = gguf_find_tensor(g, "output.weight");
         e->two_stage = true;
-        e->head_fd = open(g->path, O_RDONLY);
+        e->head_fd = open(g->path, O_RDONLY | INZ_BINARY);
         e->head_off = g->data_offset + t->offset;
         e->head.type = (int)t->type;
         e->head.rows = Q_VOCAB;
         e->head.cols = Q_H;
         if (t->type != INZ_T_F16) {
-            if (pread(e->head_fd, &e->head_hdr, sizeof(e->head_hdr), (off_t)e->head_off) != (ssize_t)sizeof(e->head_hdr) ||
+            if (inz_pread(e->head_fd, &e->head_hdr, sizeof(e->head_hdr), (off_t)e->head_off) != (ssize_t)sizeof(e->head_hdr) ||
                 !inz_qmat_view(&e->head.q, &e->head_hdr) || e->head.q.rot_block)
                 inz_die("model: output.weight must be F16 or an unrotated quantized matrix");
         }
@@ -312,8 +353,10 @@ static void load_dense(inz_engine *e) {
             inz_die("model: n-gram table has %llu rows, the hashing needs %lld", (unsigned long long)P->rows,
                     (long long)(P->offset[Q_NG_HEADS - 1] + P->prime[Q_NG_HEADS - 1]));
         // 16 random 160-byte rows per token: no readahead
+#ifndef _WIN32
         const uintptr_t a = (uintptr_t)P->table & ~(uintptr_t)4095;
         madvise((void *)a, (size_t)((uintptr_t)P->table + tab->nbytes - a), MADV_RANDOM);
+#endif
         LOGI("n-gram table: %.1f GiB mapped (%llu rows, scale %.3g)", tab->nbytes / 1073741824.0, (unsigned long long)P->rows, P->scale);
     } else if (e->n_layer > Q_PLE_LAYER) {
         inz_die("model: the n-gram table is missing (converted with --no-ngram?)");
@@ -324,7 +367,7 @@ static void load_dense(inz_engine *e) {
 static void setup_embed(inz_engine *e) {
     const gguf_tensor *t = gguf_find_tensor(e->g, "token_embd.weight");
     if (!t) inz_die("model: missing token_embd.weight");
-    e->embed_fd = open(e->g->path, O_RDONLY);
+    e->embed_fd = open(e->g->path, O_RDONLY | INZ_BINARY);
     e->embed_offset = e->g->data_offset + t->offset;
     e->embed_type = (int)t->type;
     if (t->type == INZ_T_F16) {
@@ -332,11 +375,20 @@ static void setup_embed(inz_engine *e) {
         return;
     }
     e->embed_hdr = inz_malloc(sizeof(inz_qhdr));
-    if (pread(e->embed_fd, e->embed_hdr, sizeof(inz_qhdr), (off_t)e->embed_offset) != (ssize_t)sizeof(inz_qhdr))
+    if (inz_pread(e->embed_fd, e->embed_hdr, sizeof(inz_qhdr), (off_t)e->embed_offset) != (ssize_t)sizeof(inz_qhdr))
         inz_die("model: cannot read embedding header");
     // geometry only: q/d offsets relative to the header locate rows for pread
     if (!inz_qmat_view(&e->embed, e->embed_hdr) || e->embed.rows != Q_VOCAB || e->embed.cols != Q_H || e->embed.rot_block)
         inz_die("model: token_embd.weight must be an unrotated quantized %dx%d matrix", Q_VOCAB, Q_H);
+}
+
+static bool device_cached(void *ctx, int key) {
+    inz_engine *e = ctx;
+    return !e->cpu_decode_step && gpu_expert_cached(e->gpu_experts,key);
+}
+
+static void warm_cuda_expert(void *ctx, int key, const void *blob) {
+    gpu_expert_admit(((inz_engine *)ctx)->gpu_experts, key, blob, true);
 }
 
 static void setup_experts(inz_engine *e, uint64_t other_bytes) {
@@ -375,7 +427,11 @@ static void setup_experts(inz_engine *e, uint64_t other_bytes) {
     }
     const bool all = budget >= total;
     e->ec_all_resident = all;
-    ec_config cfg = {.path = g->path, .n_layer = nl, .n_expert = Q_N_EXPERT, .offset = off, .blob_bytes = e->blob_bytes,
+    e->gpu_experts = gpu_experts_open(e, nl * Q_N_EXPERT);
+    if (e->gpu_experts) e->expert_jobs = inz_malloc(INZ_MOE_ROUTES * sizeof(*e->expert_jobs));
+    ec_config cfg = {.warm_observer = e->gpu_experts ? warm_cuda_expert : NULL, .warm_context = e,
+                     .device_cached = e->gpu_experts ? device_cached : NULL, .path = g->path, .n_layer = nl,
+                     .n_expert = Q_N_EXPERT, .offset = off, .blob_bytes = e->blob_bytes,
                      .cache_bytes = all ? total : budget, .queue_depth = 64, .sqpoll_cpu = e->opt.sqpoll_cpu,
                      .decay = e->opt.cache_decay, .all_resident = all};
     char err[256];
@@ -430,6 +486,53 @@ static void rec_copy(q_state *dst, const q_state *src) {
     memcpy(dst->S, src->S, S_FLOATS * 4);
     memcpy(dst->conv, src->conv, CONV_FLOATS * 4);
     memcpy(dst->ple_conv, src->ple_conv, PLE_FLOATS * 4);
+}
+
+// A faster isolated projection can still slow a full step on systems with a
+// shared power budget. Time real draft + verify work, without replaying tokens
+// or including client callbacks. Compare equal-size batches in ABBA order.
+enum { PLACEMENT_WARMUP = 2, PLACEMENT_BLOCK = 2, PLACEMENT_END = PLACEMENT_WARMUP + 8 * PLACEMENT_BLOCK };
+
+static double placement_begin(inz_engine *e, int k) {
+    if (!e->gpu_head && !e->gpu_experts) return 0;
+    int step = e->placement[k].steps;
+    if (e->placement[k].decided && e->placement[k].prefer_cpu &&
+        gpu_expert_resident(e->gpu_experts) > e->placement[k].resident_at_decision + 512) {
+        memset(&e->placement[k], 0, sizeof(e->placement[k]));
+        step = 0;
+    }
+    if (e->placement[k].decided) {
+        e->cpu_decode_step = e->placement[k].prefer_cpu;
+        return 0;
+    }
+    if (step < PLACEMENT_WARMUP) {
+        e->placement[k].steps++;
+        return 0;
+    }
+    int block = ((step - PLACEMENT_WARMUP) / PLACEMENT_BLOCK) % 4;
+    e->measuring_placement = true;
+    e->cpu_decode_step = block == 1 || block == 2;
+    return inz_now();
+}
+
+static void placement_end(inz_engine *e, int k, double start) {
+    if (start && (e->gpu_head || e->gpu_experts)) {
+        e->placement[k].ms[e->cpu_decode_step] += (inz_now() - start) * 1e3;
+        int steps = ++e->placement[k].steps - PLACEMENT_WARMUP;
+        double hybrid = e->placement[k].ms[0], cpu = e->placement[k].ms[1];
+        if ((steps == 4 * PLACEMENT_BLOCK && fabs(hybrid - cpu) > 0.12 * fmin(hybrid,cpu)) ||
+            steps == PLACEMENT_END - PLACEMENT_WARMUP) {
+            hybrid /= steps / 2;
+            cpu /= steps / 2;
+            e->placement[k].decided = true;
+            e->placement[k].resident_at_decision = gpu_expert_resident(e->gpu_experts);
+            e->placement[k].prefer_cpu = cpu < hybrid;
+            LOGI("decode placement (drafts=%d): CPU %.2f ms/step, hybrid %.2f ms/step, selected %s",
+                 k, cpu, hybrid, cpu < hybrid ? "CPU" : "hybrid");
+        }
+    }
+    e->cpu_decode_step = false;
+    e->measuring_placement = false;
 }
 
 static bool use_mtp(const inz_engine *e);
@@ -563,11 +666,11 @@ static void state_free(inz_engine *e) {
     rec_free(&e->ck);
     for (int i = 0; i < Q_SPEC_MAX; i++) rec_free(&e->snap[i]);
     for (int i = 0; i < Q_PSNAP_MAX; i++) psnap_free(&e->psnap[i]);
-    free(e->ck_x);
+    inz_aligned_free(e->ck_x);
     rec_free(&e->cm);
-    free(e->cm_x);
-    free(e->x_last);
-    free(e->Xm);
+    inz_aligned_free(e->cm_x);
+    inz_aligned_free(e->x_last);
+    inz_aligned_free(e->Xm);
     free(e->hist);
     free(e->tail_tok);
 }
@@ -652,18 +755,14 @@ static void dsnap_init(inz_engine *e) {
     e->state_dir[0] = 0;
     if (!opt || !*opt || !strcmp(opt, "off") || e->opt.state_space_gb <= 0) return;
     if (!strcmp(opt, "auto")) {
-        const char *home = getenv("HOME");
-        if (!home) return;
         char dir[600];
-        snprintf(dir, sizeof(dir), "%s/.cache/inferenz", home);
-        mkdir(dir, 0755);
-        const char *base = strrchr(e->opt.model_path, '/');
-        base = base ? base + 1 : e->opt.model_path;
+        if (!cache_directory(dir, sizeof(dir))) return;
+        const char *base = model_basename(e->opt.model_path);
         snprintf(e->state_dir, sizeof(e->state_dir), "%s/state", dir);
-        mkdir(e->state_dir, 0755);
+        cache_mkdir(e->state_dir);
         snprintf(e->state_dir, sizeof(e->state_dir), "%s/state/%.200s.%llu", dir, base, (unsigned long long)e->g->size);
     } else snprintf(e->state_dir, sizeof(e->state_dir), "%s", opt);
-    mkdir(e->state_dir, 0755);
+    cache_mkdir(e->state_dir);
     DIR *d = opendir(e->state_dir);
     if (!d) { LOGI("states on disk: cannot open %s, off", e->state_dir); e->state_dir[0] = 0; return; }
     for (struct dirent *de; (de = readdir(d)) && e->n_dsnap < Q_DSNAP_MAX;) {
@@ -738,7 +837,7 @@ static void dsnap_write(inz_engine *e, const int32_t *tok, int n, const q_state 
     char path[1024], tmp[1040];
     dsnap_path(e, &d, path, sizeof(path));
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | INZ_BINARY, 0644);
     if (fd < 0) return;
     dsnap_head h;
     dsnap_head_fill(e, &h, n, mtp_valid);
@@ -794,8 +893,8 @@ static q_psnap *dsnap_find(inz_engine *e, const int32_t *prompt, int n_prompt, i
         const double t0 = inz_now();
         char path[1024];
         dsnap_path(e, d, path, sizeof(path));
-        const int fd = open(path, O_RDONLY);
-        dsnap_head h, want;
+        const int fd = open(path, O_RDONLY | INZ_BINARY);
+        dsnap_head h = {0}, want;
         dsnap_head_fill(e, &want, d->n, 0);
         q_psnap *s = NULL;
         bool ok = fd >= 0 && read_all(fd, &h, sizeof(h));
@@ -825,7 +924,11 @@ static q_psnap *dsnap_find(inz_engine *e, const int32_t *prompt, int n_prompt, i
         if (fd >= 0) close(fd);
         if (ok) {
             d->used = (int64_t)time(NULL);
+#ifdef _WIN32
+            _utime(path, NULL);
+#else
             utimensat(AT_FDCWD, path, NULL, 0);
+#endif
             e->dsnap_loaded++;
             e->dsnap_tokens += (uint64_t)d->n;
             LOGI("state restored from disk: %d tokens, %.1f s", d->n, inz_now() - t0);
@@ -874,6 +977,8 @@ inz_engine *engine_open(const inz_opts *o, char *err, size_t errlen) {
     int cpus[256], nt;
     if (o->threads > 0) { nt = o->threads; e->tp = tp_create(nt, NULL); }
     else { nt = tp_default_cpus(&topo, cpus, 256); e->tp = tp_create(nt, cpus); }
+    if (!e->tp) inz_die("cannot allocate worker pool");
+    nt = tp_size(e->tp);
     LOGI("threads: %d of %d cpus (P %d threads on %d cores, E %d, LP-E %d kept for I/O), kernels %s", nt, topo.n_cpu,
          topo.n_p, topo.n_p_cores, topo.n_e, topo.n_lp, inz_kernel_isa());
     // io_uring submission thread on the last low-power core when there is one
@@ -890,6 +995,7 @@ inz_engine *engine_open(const inz_opts *o, char *err, size_t errlen) {
     e->ctx = o->ctx > 0 ? (o->ctx + Q_IDX_BLOCK - 1) / Q_IDX_BLOCK * Q_IDX_BLOCK : 32768;
     state_alloc(e);
     q_scratch_alloc(e);
+    q_gpu_init(e);
     q_state_reset(e);
     if (e->imx_path) {
         const size_t nl = (size_t)e->n_layer + (e->mtp.present ? 1 : 0);
@@ -912,6 +1018,9 @@ void engine_close(inz_engine *e) {
     dsnap_save_mark(e);  // the conversation in progress survives a restart
     if (e->ec && e->opt.hotlist && ec_save_scores(e->ec, e->opt.hotlist)) LOGI("expert scores saved to %s", e->opt.hotlist);
     ec_close(e->ec);
+    gpu_experts_close(e->gpu_experts);
+    free(e->expert_jobs);
+    q_gpu_close(e);
     q_scratch_free(e);
     state_free(e);
     inz_munmap(e->dense_mem, e->dense_bytes);
@@ -1114,6 +1223,8 @@ int engine_generate(inz_engine *e, const int32_t *prompt, int n_prompt, const ge
         int k = K;
         if (k > g->max_tokens - res->gen_tokens) k = g->max_tokens - res->gen_tokens;
         if (P + k + 1 >= e->ctx) k = 0;
+        if (use_mtp(e) && e->mtp_valid != P - m) k = 0;
+        double placement_start = placement_begin(e, k);
         int32_t vt[Q_SPEC_MAX + 1];
         vt[0] = tok;
         // MTP slots P - m .. P - 1 now have their next tokens (the last one is tok); the last row drafts d0,
@@ -1152,6 +1263,7 @@ int engine_generate(inz_engine *e, const int32_t *prompt, int n_prompt, const ge
         diag_set_phase(k ? PH_VERIFY : PH_DECODE);
         e->snap_n = k;
         q_forward(e, vt, k + 1, rows, k + 1, logits);
+        placement_end(e, k, placement_start);
         e->snap_n = 0;
         g_diag.phase_tokens[k ? PH_VERIFY : PH_DECODE] += (uint64_t)(k + 1);
         // acceptance, position by position; `next` is the token after the accepted ones
@@ -1310,6 +1422,16 @@ void engine_diag_json(inz_engine *e, jw *w) {
     jw_kstr(w, "model", e->model_name);
     jw_kstr(w, "recipe", gguf_get_str(e->g, "inz.recipe", ""));
     jw_kstr(w, "isa", inz_kernel_isa());
+    jw_kint(w, "cuda_resident_experts", gpu_expert_resident(e->gpu_experts));
+    jw_kint(w, "cuda_attention_calls", e->gpu_att_calls);
+    jw_kint(w, "cuda_shared_routes", e->gpu_shared_routes);
+    jw_kint(w, "cuda_expert_routes", e->gpu_routes);
+    jw_kint(w, "cpu_expert_routes", e->cpu_routes);
+    jw_kint(w, "cuda_projections", (e->gpu_head != NULL) + (e->gpu_candidates != NULL));
+    const int drafts = e->opt.spec && e->mtp.present ? (e->opt.spec_k < 1 ? 1 : e->opt.spec_k > Q_SPEC_MAX ? Q_SPEC_MAX : e->opt.spec_k) : 0;
+    const char *placement = !e->gpu_head && !e->gpu_experts ? "cpu" : !e->placement[drafts].decided
+        ? "calibrating" : e->placement[drafts].prefer_cpu ? "cpu" : "hybrid";
+    jw_kstr(w, "decode_backend", placement);
     jw_kint(w, "threads", tp_size(e->tp));
     jw_kint(w, "n_past", e->n_past);
     jw_kint(w, "ctx", e->ctx);

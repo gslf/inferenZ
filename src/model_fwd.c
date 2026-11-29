@@ -10,9 +10,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include "file_io.h"
 
 #include "diag.h"
+#include "gpu.h"
 #include "engine_internal.h"
 #include "util.h"
 #include "vmath.h"
@@ -369,7 +370,7 @@ static void lin_mm_group(inz_engine *e, const lin *const *W, float *const *Y, co
 static void embed_row(inz_engine *e, int tok, float *out) {
     if (e->embed_type == INZ_T_F16) {
         uint16_t h[Q_H];
-        if (pread(e->embed_fd, h, sizeof(h), (off_t)(e->embed_offset + (uint64_t)tok * sizeof(h))) != (ssize_t)sizeof(h))
+        if (inz_pread(e->embed_fd, h, sizeof(h), (off_t)(e->embed_offset + (uint64_t)tok * sizeof(h))) != (ssize_t)sizeof(h))
             inz_die("embedding read failed (token %d)", tok);
         for (int i = 0; i < Q_H; i++) out[i] = inz_f16_to_f32(h[i]);
         return;
@@ -381,7 +382,7 @@ static void embed_row(inz_engine *e, int tok, float *out) {
     uint16_t d[Q_H / INZ_GROUP];
     const uint64_t qoff = e->embed_offset + (uint64_t)((const uint8_t *)m->q - e->embed_hdr) + (uint64_t)tok * qb;
     const uint64_t doff = e->embed_offset + (uint64_t)((const uint8_t *)m->d - e->embed_hdr) + (uint64_t)tok * db;
-    if (pread(e->embed_fd, q, qb, (off_t)qoff) != (ssize_t)qb || pread(e->embed_fd, d, db, (off_t)doff) != (ssize_t)db)
+    if (inz_pread(e->embed_fd, q, qb, (off_t)qoff) != (ssize_t)qb || inz_pread(e->embed_fd, d, db, (off_t)doff) != (ssize_t)db)
         inz_die("embedding read failed (token %d)", tok);
     inz_qmat row = *m;
     row.rows = 1;
@@ -433,6 +434,16 @@ static void hc_in(inz_engine *e, const hcw *w, int n, const float *X, float *xin
     float *d = e->tmp, *m = e->big;             // [n][320], [n][4H]
     hc_job j = {w, X, e->Xn, m, xin, inj};
     tp_for(e->tp, n, 1, hc_norm_task, &j);
+    if (w->gpu_id && e->gpu_experts && !e->cpu_decode_step && n<=8) {
+        if (gpu_mixer_submit(e->gpu_experts,w->gpu_id,e->Xn,n)) {
+            if (inj) for (int t=0;t<n;t++) for (int s=0;s<Q_HC;s++)
+                inj[t*Q_HC+s]=2.0f*sigmoidf(dot_f32(w->inject+(size_t)s*Q_HCW,e->Xn+(size_t)t*Q_HCW,Q_HCW)/Q_HC);
+            const float *result=gpu_experts_finish(e->gpu_experts);
+            if (result) { memcpy(xin,result,(size_t)n*Q_H*sizeof(float)); return; }
+        }
+        LOGI("CUDA mixer failed, continuing on CPU");
+        gpu_experts_close(e->gpu_experts); e->gpu_experts=NULL;
+    }
     lin_mm(e, &w->down, e->Xn, Q_HCW, n, d, Q_HC_RANK);
     for (int i = 0; i < n * Q_HC_RANK; i++) d[i] = siluf(d[i] / Q_HC);
     lin_mm(e, &w->up, d, Q_HC_RANK, n, m, Q_HCW);
@@ -658,8 +669,60 @@ static void dn_out_task(void *ctx, int64_t b, int64_t e_, int tid) {
     }
 }
 
+// The attention input projections share a quantized activation. Stitch their
+// rows in VRAM at load time so decode needs a single launch and transfer.
+static bool attention_gemm(inz_engine *e, gpu_head *g, const lin *w, const float *x, int n, float *out) {
+    inz_xq_begin(&e->gemm_x, n, w->cols, w->q.rot_block, w->q.rot_seed);
+    xq_job q = {&e->gemm_x, x, w->cols, e->gemm_tmp};
+    tp_for(e->tp, n, 4, xq_task, &q);
+    return gpu_prefill_run(e->gpu_prefill, g, &e->gemm_x, out);
+}
+
+static bool attention_input(inz_engine *e, gpu_head **device, const lin *const *w, float *const *y,
+                            int count, const lin *ab, float *ab_out, const float *x, int n) {
+    bool gemm = n >= GEMM_MIN_T && e->gpu_prefill;
+    if (!*device || e->cpu_decode_step || (!gemm && n > INZ_GPU_BATCH)) return false;
+    int rows = 0;
+    for (int i = 0; i < count; i++) rows += w[i]->rows;
+    if (gemm || gpu_submit(*device, w[0], e->acts, x, Q_H, n)) {
+        if (ab) lin_mm(e, ab, x, Q_H, n, ab_out, ab->rows);
+        if (gemm ? attention_gemm(e,*device,w[0],x,n,e->gpu_att_rows) : gpu_finish(*device, e->gpu_att_rows, rows, n)) {
+            for (int t = 0; t < n; t++) {
+                const float *src = e->gpu_att_rows + t * rows;
+                for (int i = 0; i < count; i++) {
+                    memcpy(y[i] + t*w[i]->rows, src, sizeof(float)*w[i]->rows);
+                    src += w[i]->rows;
+                }
+            }
+            e->gpu_att_calls++;
+            return true;
+        }
+    }
+    gpu_close(*device); *device = NULL;
+    return false;
+}
+
+static void attention_output(inz_engine *e, gpu_head **device, const lin *w, const float *x, int n, float *y) {
+    if (*device && !e->cpu_decode_step && e->gpu_prefill && n >= GEMM_MIN_T) {
+        if (attention_gemm(e, *device, w, x, n, y)) {
+            e->gpu_att_calls++;
+            return;
+        }
+        gpu_close(*device);
+        *device = NULL;
+    }
+    if (*device && !e->cpu_decode_step && n <= INZ_GPU_BATCH) {
+        if (gpu_submit(*device, w, e->acts, x, w->cols, n) && gpu_finish(*device, y, w->rows, n)) {
+            e->gpu_att_calls++;
+            return;
+        }
+        gpu_close(*device); *device = NULL;
+    }
+    lin_mm(e, w, x, w->cols, n, y, w->rows);
+}
+
 static void dn_block(inz_engine *e, int l, int n, const float *xin, float *y) {
-    const q_layer *L = &e->L[l];
+    q_layer *L = &e->L[l];
     const int li = q_dn_index(l);
     float *qkv = e->big, *z = e->tmp2, *o = e->tmp, *cv = e->Xn;  // [n][10240], [n][6144], [n][6144], [n][10240]
     lin abl;
@@ -668,7 +731,8 @@ static void dn_block(inz_engine *e, int l, int n, const float *xin, float *y) {
     const lin *W[3] = {&L->dn_qkv, &L->dn_z, &abl};
     float *Y[3] = {qkv, z, abm};
     const int ldy[3] = {Q_DN_CONV, Q_DN_VAL, 2 * Q_DN_NV};
-    lin_mm_group(e, W, Y, ldy, 3, xin, Q_H, n);
+    if (!attention_input(e, &L->gpu_att_in, W, Y, 2, &abl, abm, xin, n))
+        lin_mm_group(e, W, Y, ldy, 3, xin, Q_H, n);
     dn_job j = {e, L, li, n, qkv, cv, abm, g, beta, o, z};
     tp_for(e->tp, (int64_t)n * Q_DN_NK, 1, dn_prep_task, &j);
     tp_for(e->tp, Q_DN_NV, 1, dn_scan_task, &j);
@@ -688,7 +752,7 @@ static void dn_block(inz_engine *e, int l, int n, const float *xin, float *y) {
         if (src >= 0) memcpy(cs + (size_t)i * Q_DN_CONV, qkv + (size_t)src * Q_DN_CONV, sizeof(float) * Q_DN_CONV);
         else memmove(cs + (size_t)i * Q_DN_CONV, cs + (size_t)(i + n) * Q_DN_CONV, sizeof(float) * Q_DN_CONV);
     }
-    lin_mm(e, &L->dn_out, o, Q_DN_VAL, n, y, Q_H);
+    attention_output(e, &L->gpu_att_out, &L->dn_out, o, n, y);
 }
 
 /* ------------------------------------------------------------------ */
@@ -783,14 +847,15 @@ static void qsa_head_task(void *ctx, int64_t b, int64_t e_, int tid) {
 }
 
 // ai: attention cache index (0..11 for the model's QSA layers, Q_N_ATTN for the MTP layer)
-static void qsa_block(inz_engine *e, const q_layer *L, int ai, int n, int p0, const float *xin, float *y) {
+static void qsa_block(inz_engine *e, q_layer *L, int ai, int n, int p0, const float *xin, float *y) {
     float *qg = e->big;                         // [n][12288]: per head q (256) | gate (256)
     float *kv = e->tmp;                         // [n][1024]: k | v
     float *idx = e->tmp2;                       // [n][640]: 4 index query heads | index key
     const lin *W[3] = {&L->at_q, &L->at_kv, &L->at_idx};
     float *Y[3] = {qg, kv, idx};
     const int ldy[3] = {Q_QPROJ, 2 * Q_KV, Q_IDX_PROJ};
-    lin_mm_group(e, W, Y, ldy, 3, xin, Q_H, n);
+    if (!attention_input(e, &L->gpu_att_in, W, Y, 3, NULL, NULL, xin, n))
+        lin_mm_group(e, W, Y, ldy, 3, xin, Q_H, n);
     float *q = e->Xn;                           // [n][24][256] (Xn is free inside a block)
     float *gate = e->Xn + (size_t)Q_MAX_T * Q_NH * Q_HD;
     float *iq = e->y;                           // [n][4][128] (y is written only by o_proj, at the end)
@@ -837,7 +902,7 @@ static void qsa_block(inz_engine *e, const q_layer *L, int ai, int n, int p0, co
     qsa_job j = {e, ai, n, p0, q, iq, gate, att};
     tp_for(e->tp, n, 1, qsa_select_task, &j);
     tp_for(e->tp, (int64_t)n * Q_NH, 1, qsa_head_task, &j);
-    lin_mm(e, &L->at_o, att, Q_NH * Q_HD, n, y, Q_H);
+    attention_output(e, &L->gpu_att_out, &L->at_o, att, n, y);
 }
 
 /* ------------------------------------------------------------------ */
@@ -989,6 +1054,37 @@ static void experts_batch(inz_engine *e, const unit *const *us, const uint8_t *c
 }
 
 // l: expert cache layer (0..47, n_layer for the MTP layer)
+// A prompt gives us a frequency sample before the first generated token. Fill
+// open device slots from the most frequently routed experts in each layer.
+static void seed_prompt_experts(inz_engine *e, const unit *units, int nu, int layer, int n, int budget) {
+    int head[Q_MAX_T + 1], next[Q_N_EXPERT];
+    memset(head, -1, (n + 1) * sizeof(*head));
+    for (int i = nu - 1; i >= 0; i--) {
+        int count = units[i].ntok;
+        next[i] = head[count];
+        head[count] = i;
+    }
+    for (int count = n; count >= 2 && budget; count--) {
+        for (int i = head[count]; i >= 0 && budget; i = next[i]) {
+            int key = layer * Q_N_EXPERT + units[i].expert;
+            if (gpu_expert_cached(e->gpu_experts, key)) continue;
+            const void *blob = ec_peek_full(e->ec, key);
+            if (blob) {
+                gpu_expert_admit(e->gpu_experts, key, blob, true);
+                budget--;
+            }
+        }
+    }
+}
+
+static void shared_down(inz_engine *e, const q_layer *L, float *GU, int n, float *D) {
+    for (int t = 0; t < n; t++) {
+        float *r = GU + (size_t)t * 2 * Q_SHARED_FF;
+        for (int c = 0; c < Q_SHARED_FF; c++) r[c] = siluf(r[c]) * r[Q_SHARED_FF + c];
+    }
+    lin_mm(e, &L->sh_down, GU, 2 * Q_SHARED_FF, n, D, Q_H);
+}
+
 static void moe_block(inz_engine *e, const q_layer *L, int l, int n, const float *xin, float *y) {
     const uint64_t io_start = ec_read_bytes(e->ec);
     e->imx_layer = l;
@@ -1035,9 +1131,36 @@ static void moe_block(inz_engine *e, const q_layer *L, int l, int n, const float
     // (decode), then compute the resident ones while the SSD works, then the rest as they arrive
     bool done[Q_N_EXPERT] = {0}, asked[Q_N_EXPERT] = {0};
     int left = nu, lvl;
+    inz_gpu_route *routes = e->expert_jobs;
+    _Static_assert(Q_MAX_T <= INZ_MOE_TOKENS && Q_MAX_T*Q_TOPK <= INZ_MOE_ROUTES, "expert dispatch capacity");
+    bool on_gpu[Q_N_EXPERT] = {0};
+    int nr = 0;
+    bool shared_gpu = e->gpu_experts && L->gpu_shared && !e->cpu_decode_step && n < GEMM_MIN_T;
+    if (e->gpu_experts && n <= INZ_MOE_TOKENS) {
+        uint64_t dispatch_start = diag_tsc();
+        for (int i = 0; i < nu; i++) {
+            const unit *u = &units[i];
+            int slot = gpu_expert_slot(e->gpu_experts, l * Q_N_EXPERT + u->expert);
+            // For longer per-expert batches the CPU uses a distinct GEMM quantizer.
+            if (slot < 0 || e->cpu_decode_step || u->ntok >= GEMM_MIN_T) continue;
+            for (int j = 0; j < u->ntok; j++)
+                routes[nr++] = (inz_gpu_route){slot, u->tok[j], u->slot[j], u->w[j]};
+            done[i] = on_gpu[i] = true;
+            left--;
+        }
+        if (shared_gpu) for (int t = 0; t < n; t++)
+            routes[nr++] = (inz_gpu_route){-1-l,t,-1-t,1};
+        if (nr && !gpu_experts_submit(e->gpu_experts, routes, nr, xin, n)) {
+            LOGI("CUDA expert dispatch failed, retrying on CPU");
+            gpu_experts_close(e->gpu_experts); e->gpu_experts = NULL;
+            memset(done, 0, sizeof(done)); nr = 0; left = nu; shared_gpu = false;
+        }
+        if (nr) diag_add(DG_GPU_EXPERT, l, dispatch_start, 0, 0);
+    }
+    int device_units = nu - left;
     if (n <= 8)
         for (int i = 0; i < nu; i++)
-            if (!ec_is_resident(e->ec, l, units[i].expert)) { ec_request(e->ec, l, units[i].expert, 1.0f, EC_FULL); asked[i] = true; }
+            if (!done[i] && !ec_is_resident(e->ec, l, units[i].expert)) { ec_request(e->ec, l, units[i].expert, 1.0f, EC_FULL); asked[i] = true; }
     // Compute the shared expert while the requested experts are arriving. Its gate|up runs in one dispatch with the
     // lookahead: the residual drifts slowly, so this layer's MoE input through the next layer's router predicts
     // the next layer's experts.
@@ -1047,32 +1170,33 @@ static void moe_block(inz_engine *e, const q_layer *L, int l, int n, const float
     const lin *W[2] = {&L->sh_gu, look ? &e->L[l + 1].router : NULL};
     float *Y[2] = {GU, lg2};
     const int ldy[2] = {2 * Q_SHARED_FF, Q_N_EXPERT};
-    lin_mm_group(e, W, Y, ldy, look ? 2 : 1, xin, Q_H, n);
-    diag_add(DG_SHARED, l, t0, q_lin_bytes(&L->sh_gu) + (look ? q_lin_bytes(&e->L[l + 1].router) : 0), 0);
+    if (!shared_gpu) lin_mm_group(e, W, Y, ldy, look ? 2 : 1, xin, Q_H, n);
+    else if (look) lin_mm(e, W[1], xin, Q_H, n, lg2, Q_N_EXPERT);
+    diag_add(DG_SHARED, l, t0, (shared_gpu ? 0 : q_lin_bytes(&L->sh_gu)) + (look ? q_lin_bytes(&e->L[l + 1].router) : 0), 0);
     if (look) {
         const uint64_t tl = diag_tsc();
         for (int t = 0; t < n; t++) {
             const float *lg = lg2 + (size_t)t * Q_N_EXPERT;
             int32_t ps[Q_TOPK];
             topk_f32(lg, Q_N_EXPERT, Q_TOPK, ps);
-            for (int k = 0; k < Q_TOPK; k++) ec_prefetch(e->ec, l + 1, ps[k], 0.5f, EC_FULL);
+            for (int k = 0; k < Q_TOPK; k++) {
+                if (e->gpu_experts && !e->cpu_decode_step && gpu_expert_cached(e->gpu_experts,(l+1)*Q_N_EXPERT+ps[k])) continue;
+                ec_prefetch(e->ec, l + 1, ps[k], 0.5f, EC_FULL);
+            }
             if (n == 1) { memcpy(e->pred[l + 1], ps, sizeof(ps)); e->pred_valid[l + 1] = true; g_diag.pred_total += Q_TOPK; }
         }
         diag_add(DG_PREFETCH, l, tl, 0, 0);
     }
     t0 = diag_tsc();
-    for (int t = 0; t < n; t++) {
-        float *r = GU + (size_t)t * 2 * Q_SHARED_FF;
-        for (int c = 0; c < Q_SHARED_FF; c++) r[c] = siluf(r[c]) * r[Q_SHARED_FF + c];
-    }
-    lin_mm(e, &L->sh_down, GU, 2 * Q_SHARED_FF, n, D, Q_H);
-    diag_add(DG_SHARED, l, t0, q_lin_bytes(&L->sh_down), 0);
+    if (!shared_gpu) shared_down(e,L,GU,n,D);
+    diag_add(DG_SHARED, l, t0, shared_gpu ? 0 : q_lin_bytes(&L->sh_down), 0);
     t0 = diag_tsc();
     const bool batch = n <= 8 && nu <= EB_MAX && !e->imx_exp && e->expert_type != INZ_T_F16 && e->expert_type != INZ_T_F32;
     const unit *bu[EB_MAX];
     const uint8_t *bb[EB_MAX];
     int nb = 0;
     for (int i = 0; i < nu; i++) {
+        if (done[i]) continue;
         const uint8_t *b = ec_try_acquire(e->ec, l, units[i].expert, 1.0f, EC_FULL, &lvl);
         if (!b) { if (!asked[i]) ec_request(e->ec, l, units[i].expert, 1.0f, EC_FULL); continue; }
         if (batch) { bu[nb] = &units[i]; bb[nb++] = b; }
@@ -1087,7 +1211,7 @@ static void moe_block(inz_engine *e, const q_layer *L, int l, int n, const float
         experts_batch(e, bu, bb, nb, n, xin);
         for (int i = 0; i < nb; i++) ec_release(e->ec, l, bu[i]->expert);
     }
-    diag_add(DG_EXPERT_HIT, l, t0, (uint64_t)(nu - left) * e->blob_bytes, 0);
+    diag_add(DG_EXPERT_HIT, l, t0, (uint64_t)(nu - left - device_units) * e->blob_bytes, 0);
     t0 = diag_tsc();
     while (left > 0) {
         bool progress = false;
@@ -1131,6 +1255,49 @@ static void moe_block(inz_engine *e, const q_layer *L, int l, int n, const float
         t0 = diag_tsc();
     }
     diag_add(DG_EXPERT_MISS, l, t0, 0, 0);
+    if (nr) {
+        uint64_t wait_start = diag_tsc();
+        const float *values = gpu_experts_finish(e->gpu_experts);
+        if (values) {
+            for (int j = 0; j < nr; j++) {
+                if (routes[j].output < 0) {
+                    memcpy(D + (size_t)routes[j].token*Q_H,values + (size_t)j*Q_H,sizeof(float)*Q_H);
+                    continue;
+                }
+                float *dst = e->moe_out + (size_t)routes[j].output * Q_H;
+                const float *src = values + (size_t)j * Q_H;
+                for (int c = 0; c < Q_H; c++) dst[c] = routes[j].weight * src[c];
+            }
+            if (shared_gpu) { nr -= n; e->gpu_shared_routes += n; }
+            for (int i = 0; i < nu; i++) if (on_gpu[i]) ec_device_hit(e->ec, l*Q_N_EXPERT + units[i].expert);
+        } else {
+            LOGI("CUDA expert execution failed, recomputing batch on CPU");
+            gpu_experts_close(e->gpu_experts); e->gpu_experts = NULL;
+            for (int i = 0; i < nu; i++) if (on_gpu[i]) {
+                const uint8_t *b = ec_acquire(e->ec, l, units[i].expert, 1.0f, EC_FULL, &lvl);
+                expert_compute(e, b, &units[i], xin, e->moe_out);
+                ec_release(e->ec, l, units[i].expert);
+            }
+            if (shared_gpu) {
+                lin_mm(e,&L->sh_gu,xin,Q_H,n,GU,2*Q_SHARED_FF);
+                shared_down(e,L,GU,n,D);
+            }
+            nr = 0;
+        }
+        diag_add(DG_GPU_EXPERT, l, wait_start, 0, 0);
+    }
+    e->gpu_routes += nr;
+    e->cpu_routes += (uint64_t)n * Q_TOPK - nr;
+    if (e->gpu_experts && n >= GEMM_MIN_T) {
+        int budget = gpu_expert_prefill_budget(e->gpu_experts);
+        if (budget) seed_prompt_experts(e, units, nu, l, n, budget);
+    }
+    if (e->gpu_experts && !(e->cpu_decode_step && e->measuring_placement) && n <= INZ_MOE_TOKENS)
+        for (int i = 0; i < nu; i++) if (!on_gpu[i]) {
+            int key = l * Q_N_EXPERT + units[i].expert;
+            const void *blob = ec_peek_full(e->ec, key);
+            if (blob) gpu_expert_admit(e->gpu_experts, key, blob, false);
+        }
     for (int t = 0; t < n; t++) {                // routed outputs in rank order: deterministic
         float *yt = y + (size_t)t * Q_H;
         for (int k = 0; k < Q_TOPK; k++) {
@@ -1199,18 +1366,18 @@ void q_scratch_alloc(inz_engine *e) {
 }
 
 void q_scratch_free(inz_engine *e) {
-    free(e->X); free(e->X2); free(e->Xn); free(e->xin); free(e->y); free(e->inj); free(e->tmp); free(e->tmp2); free(e->big);
-    free(e->ex_x); free(e->ex_gu); free(e->ex_d); free(e->units); free(e->moe_out);
+    inz_aligned_free(e->X); inz_aligned_free(e->X2); inz_aligned_free(e->Xn); inz_aligned_free(e->xin); inz_aligned_free(e->y); inz_aligned_free(e->inj); inz_aligned_free(e->tmp); inz_aligned_free(e->tmp2); inz_aligned_free(e->big);
+    inz_aligned_free(e->ex_x); inz_aligned_free(e->ex_gu); inz_aligned_free(e->ex_d); free(e->units); inz_aligned_free(e->moe_out);
     for (int i = 0; i < EB_MAX; i++) inz_act_free(&e->eb_acts[i]);
     for (int i = 0; i < 8; i++) inz_act_free(&e->eb_xa[i]);
-    free(e->eb_items); free(e->eb_gu); free(e->eb_d); free(e->eb_acts); free(e->eb_xa);
-    free(e->dn_ab); free(e->dn_g); free(e->dn_beta);
+    free(e->eb_items); inz_aligned_free(e->eb_gu); inz_aligned_free(e->eb_d); free(e->eb_acts); free(e->eb_xa);
+    inz_aligned_free(e->dn_ab); inz_aligned_free(e->dn_g); inz_aligned_free(e->dn_beta);
     for (int i = 0; i < Q_MAX_T; i++) inz_act_free(&e->acts[i]);
     free(e->acts);
     const int nthr = tp_size(e->tp);
-    for (int i = 0; i < nthr; i++) { free(e->att_scr[i]); free(e->gemm_tb[i]); free(e->gemm_tmp[i]); }
+    for (int i = 0; i < nthr; i++) { inz_aligned_free(e->att_scr[i]); inz_aligned_free(e->gemm_tb[i]); inz_aligned_free(e->gemm_tmp[i]); }
     free(e->att_scr); free(e->gemm_tb); free(e->gemm_tmp);
-    free(e->att_sel); free(e->att_nsel);
+    inz_aligned_free(e->att_sel); free(e->att_nsel);
     inz_xq_free(&e->gemm_x);
 }
 
@@ -1242,7 +1409,7 @@ void q_forward(inz_engine *e, const int32_t *tokens, int n, const int *logits_ro
         if (pth && *pth) dump = fopen(pth, "wb");
     }
     for (int l = 0; l < e->n_layer; l++) {
-        const q_layer *L = &e->L[l];
+        q_layer *L = &e->L[l];
         if (l == Q_PLE_LAYER && e->ple.present) {
             t0 = diag_tsc();
             ple_forward(e, n, p0, e->X);
@@ -1288,7 +1455,7 @@ static void head_rows_task(void *ctx, int64_t b, int64_t e_, int tid) {
         const int r = j->cand[k];
         if (e->head.type == INZ_T_F16) {
             uint16_t row[Q_H];
-            if (pread(e->head_fd, row, sizeof(row), (off_t)(e->head_off + (uint64_t)r * sizeof(row))) != (ssize_t)sizeof(row))
+            if (inz_pread(e->head_fd, row, sizeof(row), (off_t)(e->head_off + (uint64_t)r * sizeof(row))) != (ssize_t)sizeof(row))
                 inz_die("LM head row read failed");
             j->ex[k] = dot_f16(row, j->x, Q_H);
             continue;
@@ -1297,8 +1464,8 @@ static void head_rows_task(void *ctx, int64_t b, int64_t e_, int tid) {
         const size_t qrow = (size_t)m->ngroups * m->qbytes, drow = (size_t)m->ngroups * 2;
         const uint64_t qbase = e->head_off + (uint64_t)((const uint8_t *)m->q - (const uint8_t *)&e->head_hdr);
         const uint64_t dbase = e->head_off + (uint64_t)((const uint8_t *)m->d - (const uint8_t *)&e->head_hdr);
-        if (pread(e->head_fd, j->qbuf + (size_t)k * qrow, qrow, (off_t)(qbase + (uint64_t)r * qrow)) != (ssize_t)qrow ||
-            pread(e->head_fd, j->dbuf + (size_t)k * m->ngroups, drow, (off_t)(dbase + (uint64_t)r * drow)) != (ssize_t)drow)
+        if (inz_pread(e->head_fd, j->qbuf + (size_t)k * qrow, qrow, (off_t)(qbase + (uint64_t)r * qrow)) != (ssize_t)qrow ||
+            inz_pread(e->head_fd, j->dbuf + (size_t)k * m->ngroups, drow, (off_t)(dbase + (uint64_t)r * drow)) != (ssize_t)drow)
             inz_die("LM head row read failed");
     }
 }
@@ -1329,7 +1496,16 @@ static void head_rescore(inz_engine *e, const float *x, float *lg) {
         j.qbuf = inz_malloc((size_t)e->head.q.ngroups * e->head.q.qbytes * nc);
         j.dbuf = inz_malloc(sizeof(uint16_t) * (size_t)e->head.q.ngroups * nc);
     }
-    tp_for(e->tp, nc, 8, head_rows_task, &j);
+    bool on_gpu = false;
+    if (e->gpu_candidates && !e->cpu_decode_step) {
+        on_gpu = gpu_gather(e->gpu_candidates, x, cand, nc, ex);
+        if (!on_gpu) {
+            LOGI("CUDA candidate read failed, retrying on CPU");
+            gpu_close(e->gpu_candidates);
+            e->gpu_candidates = NULL;
+        }
+    }
+    if (!on_gpu) tp_for(e->tp, nc, 8, head_rows_task, &j);
     if (e->head.type != INZ_T_F16) {
         inz_qmat sub = e->head.q;
         sub.rows = nc;
@@ -1357,6 +1533,146 @@ static void head_rescore(inz_engine *e, const float *x, float *lg) {
     free(cand);
 }
 
+// Pack projections with identical input transforms so each token is transferred once.
+static gpu_head *attention_group(const lin *const *parts, int count) {
+    const lin *first = parts[0];
+    int rows = 0;
+    for (int i = 0; i < count; i++) {
+        const lin *m = parts[i];
+        if (m->type != INZ_T_Q8G || m->imx || m->cols != Q_H ||
+            m->q.rot_block != first->q.rot_block || m->q.rot_seed != first->q.rot_seed)
+            return NULL;
+        rows += m->rows;
+    }
+    lin joined = *first;
+    joined.rows = joined.q.rows = rows;
+    uint8_t *weights = inz_malloc((size_t)rows * Q_H);
+    uint16_t *scales = inz_malloc((size_t)rows * (Q_H / 64) * sizeof(*scales));
+    size_t offset = 0;
+    for (int i = 0; i < count; i++) {
+        size_t size = (size_t)parts[i]->rows * Q_H;
+        memcpy(weights + offset, parts[i]->q.q, size);
+        memcpy(scales + offset / 64, parts[i]->q.d, size / 64 * sizeof(*scales));
+        offset += size;
+    }
+    joined.q.q = weights;
+    joined.q.d = scales;
+    gpu_head *group = gpu_open(&joined, false);
+    free(weights);
+    free(scales);
+    return group;
+}
+
+static void attention_init(inz_engine *e) {
+    for (int l = 0; l < e->n_layer + (int)e->mtp.present; l++) {
+        q_layer *L = l == e->n_layer ? &e->mtp.L : &e->L[l];
+        bool qsa = q_is_attn(l) || l == e->n_layer;
+        const lin *parts[] = {qsa ? &L->at_q : &L->dn_qkv, qsa ? &L->at_kv : &L->dn_z, &L->at_idx};
+        L->gpu_att_in = attention_group(parts, qsa ? 3 : 2);
+        const lin *out = qsa ? &L->at_o : &L->dn_out;
+        if (out->type == INZ_T_Q8G && !out->imx) L->gpu_att_out = gpu_open(out, false);
+    }
+    e->gpu_prefill = gpu_prefill_open(e->gpu_head, Q_MAX_T, Q_DN_CONV+Q_DN_VAL, Q_DN_VAL);
+    e->gpu_att_rows = inz_malloc((e->gpu_prefill ? Q_MAX_T : INZ_GPU_BATCH)*(Q_DN_CONV+Q_DN_VAL)*sizeof(float));
+}
+
+void q_gpu_close(inz_engine *e) {
+    for (int l = 0; l < e->n_layer + (int)e->mtp.present; l++) {
+        q_layer *L = l == e->n_layer ? &e->mtp.L : &e->L[l];
+        gpu_close(L->gpu_att_in); gpu_close(L->gpu_att_out);
+        L->gpu_att_in = L->gpu_att_out = NULL;
+    }
+    gpu_prefill_close(e->gpu_prefill); e->gpu_prefill = NULL;
+    free(e->gpu_att_rows); e->gpu_att_rows = NULL;
+    gpu_close(e->gpu_head);
+    gpu_close(e->gpu_candidates);
+    e->gpu_head = e->gpu_candidates = NULL;
+}
+
+// The exact candidate rows normally come from the file. Keep a second,
+// optional copy in VRAM only if sparse gathers agree and beat warmed reads.
+static void init_gpu_candidates(inz_engine *e, const float *x) {
+    if (!e->two_stage || e->head.type != INZ_T_F16) return;
+    lin exact;
+    const gguf_tensor *t = gguf_find_tensor(e->g, "output.weight");
+    if (!t || t->nbytes < (size_t)Q_VOCAB * Q_H * sizeof(uint16_t) ||
+        !q_bind_lin(&exact, INZ_T_F16, Q_VOCAB, Q_H, t->data)) return;
+    gpu_head *g = gpu_open(&exact, false);
+    if (!g) return;
+    enum { N = 128 };
+    int32_t ids[N];
+    float cpu[N], gpu[N];
+    for (int i = 0; i < N; i++) ids[i] = (int)((int64_t)i * (Q_VOCAB - 1) / (N - 1));
+    head_job job = {e, ids, NULL, NULL, x, cpu};
+    double tc = HUGE_VAL, tg = HUGE_VAL;
+    for (int i = 0; i < 4; i++) {
+        double start = inz_now();
+        tp_for(e->tp, N, 8, head_rows_task, &job);
+        double middle = inz_now();
+        if (!gpu_gather(g, x, ids, N, gpu) || memcmp(cpu, gpu, sizeof(cpu))) {
+            LOGI("CUDA candidate check failed, using file-backed exact rows");
+            gpu_close(g);
+            return;
+        }
+        double end = inz_now();
+        if (i) { tc = fmin(tc, middle - start); tg = fmin(tg, end - middle); }
+    }
+    if (tg < tc) e->gpu_candidates = g;
+    else gpu_close(g);
+    LOGI("exact candidate rows: CPU %.2f ms, CUDA %.2f ms, selected %s", tc*1e3, tg*1e3,
+         e->gpu_candidates ? "CUDA" : "CPU");
+}
+
+// Measure transfers and activation preparation along with the projection.
+void q_gpu_init(inz_engine *e) {
+    const char *mode = getenv("INZ_CUDA");
+    if ((mode && !strcmp(mode, "0")) || e->imx_path) return;
+    const lin *w = e->two_stage ? &e->head_screen : &e->head;
+    gpu_head *gpu_matrix = gpu_open(w, true);
+    if (!gpu_matrix) return;
+    float *x = inz_malloc(sizeof(float) * w->cols);
+    float *cpu = inz_malloc(sizeof(float) * w->rows);
+    float *gpu = inz_malloc(sizeof(float) * w->rows);
+    uint32_t rng = 12345;
+    for (int i = 0; i < w->cols; i++) {
+        rng = 1664525u * rng + 1013904223u;
+        x[i] = (float)(rng >> 8) / 8388608.0f - 1.0f;
+    }
+    double tc = HUGE_VAL, tg = HUGE_VAL;
+    bool ok = true;
+    for (int rep = 0; rep < 4 && ok; rep++) {
+        double start = inz_now();
+        lin_mm(e, w, x, w->cols, 1, cpu, w->rows);
+        double middle = inz_now();
+        ok = gpu_submit(gpu_matrix, w, e->acts, x, w->cols, 1) && gpu_finish(gpu_matrix, gpu, w->rows, 1);
+        double end = inz_now();
+        if (rep) { tc = fmin(tc, middle - start); tg = fmin(tg, end - middle); }
+    }
+    for (int i = 0; ok && i < w->rows; i++) {
+        if (!isfinite(cpu[i]) || cpu[i] != gpu[i]) ok = false;
+    }
+    free(cpu); free(gpu);
+    if (ok && tg < tc) e->gpu_head = gpu_matrix;
+    else gpu_close(gpu_matrix);
+    if (ok) LOGI("LM head: CPU %.2f ms, CUDA %.2f ms, selected %s", tc*1e3, tg*1e3,
+                 e->gpu_head ? "CUDA" : "CPU");
+    else LOGI("CUDA projection or parity check failed, using CPU");
+    if (e->gpu_head) {
+        init_gpu_candidates(e, x);
+        attention_init(e);
+    }
+    free(x);
+}
+
+static void head_project(inz_engine *e, const lin *w, const float *x, int n, float *y) {
+    if (e->gpu_head && !e->cpu_decode_step && n <= INZ_GPU_BATCH) {
+        if (gpu_submit(e->gpu_head, w, e->acts, x, w->cols, n) && gpu_finish(e->gpu_head, y, w->rows, n)) return;
+        LOGI("CUDA projection failed, retrying on CPU");
+        q_gpu_close(e);
+    }
+    lin_mm(e, w, x, w->cols, n, y, w->rows);
+}
+
 // final mixer (no other norm) of residual rows X, then the LM head on the requested rows
 void q_head(inz_engine *e, const hcw *mixer, const float *X, int n, const int *logits_rows, int n_logits, float *out_logits) {
     uint64_t t0 = diag_tsc();
@@ -1364,11 +1680,11 @@ void q_head(inz_engine *e, const hcw *mixer, const float *X, int n, const int *l
     float *rows = e->tmp;                       // [n_logits][H]
     for (int i = 0; i < n_logits; i++) memcpy(rows + (size_t)i * Q_H, e->xin + (size_t)logits_rows[i] * Q_H, sizeof(float) * Q_H);
     if (!e->two_stage) {
-        lin_mm(e, &e->head, rows, Q_H, n_logits, out_logits, Q_VOCAB);
+        head_project(e, &e->head, rows, n_logits, out_logits);
         diag_add(DG_LM_HEAD, -1, t0, q_lin_bytes(&e->head), 2ull * n_logits * Q_VOCAB * Q_H);
         return;
     }
-    lin_mm(e, &e->head_screen, rows, Q_H, n_logits, out_logits, Q_VOCAB);
+    head_project(e, &e->head_screen, rows, n_logits, out_logits);
     const uint64_t c0 = e->head_cands;
     for (int i = 0; i < n_logits; i++) head_rescore(e, rows + (size_t)i * Q_H, out_logits + (size_t)i * Q_VOCAB);
     diag_add(DG_LM_HEAD, -1, t0, q_lin_bytes(&e->head_screen) + (e->head_cands - c0) * (uint64_t)inz_mat_bytes(e->head.type, 1, Q_H),
@@ -1398,7 +1714,7 @@ void q_mtp_forward(inz_engine *e, const float *X, int ldx, const int32_t *next, 
     const diag_phase phase = g_diag.phase;
     diag_set_phase(PH_DRAFT);
     g_diag.phase_tokens[PH_DRAFT] += (uint64_t)n;
-    const q_mtp *M = &e->mtp;
+    q_mtp *M = &e->mtp;
     uint64_t t0 = diag_tsc();
     // X0 = [fc_hidden . (rmsnorm(X_s) * norm_hid_s)]_s : 4n rows of H through one H x H matrix
     mtp_norm_job nj = {X, ldx, e->Xn, M->norm_hid};
@@ -1420,7 +1736,7 @@ void q_mtp_forward(inz_engine *e, const float *X, int ldx, const int32_t *next, 
             for (int i = 0; i < Q_H; i++) xs[i] += ef[(size_t)t * Q_H + i];
         }
     diag_add(DG_DRAFT, -1, t0, q_lin_bytes(&M->fc_hid) + q_lin_bytes(&M->fc_emb), 0);
-    const q_layer *L = &M->L;
+    q_layer *L = &M->L;
     const int l = e->n_layer;                   // the MTP layer's index in the expert cache and in diagnostics
     t0 = diag_tsc();
     hc_in(e, &L->ahc, n, e->X2, e->xin, e->inj);

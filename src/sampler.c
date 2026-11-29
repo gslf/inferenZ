@@ -97,6 +97,10 @@ static int cmp_desc(const void *a, const void *b, void *ctx) {
     float x = pr[*(const int *)a], y = pr[*(const int *)b];
     return x < y ? 1 : x > y ? -1 : (*(const int *)a > *(const int *)b) - (*(const int *)a < *(const int *)b);
 }
+#ifdef _WIN32
+static int cmp_desc_win(void *x, const void *a, const void *b) { return cmp_desc(a, b, x); }
+#endif
+
 
 static bool better(const float *x, int a, int b) {
     return x[a] > x[b] || (x[a] == x[b] && a < b);
@@ -122,7 +126,11 @@ int topk_f32(const float *x, int n, int k, int *idx) {
         idx[0] = i;
         sift(x, idx, k, 0);
     }
+#ifdef _WIN32
+    qsort_s(idx, k, sizeof(int), cmp_desc_win, (void *)x);
+#else
     qsort_r(idx, k, sizeof(int), cmp_desc, (void *)x);
+#endif
     return k;
 }
 

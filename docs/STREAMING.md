@@ -20,17 +20,20 @@ The model directory should be `chattr +C` on btrfs (no copy-on-write, no compres
 
 - **Arena.** One anonymous, huge-page-advised arena divided into fixed slots of one blob each. The budget is automatic: the engine's whole footprint stays within `MemTotal − reserve` (and within what is free), or `--cache 40G`. The reserve (`--ram-reserve`, default max(10 GB, 30% of RAM)) keeps the desktop and the page cache out of swap.
 - **One cache for all layers.** The 48 layers and the MTP layer (index 48) share the slots.
-- **I/O.** Reads go through `io_uring` with a registered file. Fixed buffers are used when `RLIMIT_MEMLOCK` allows; optional SQPOLL can be pinned to a low-power core.
+- **I/O.** Linux uses `io_uring` with a registered file and uses fixed buffers when `RLIMIT_MEMLOCK` allows. Optional SQPOLL can be pinned to a low-power core. Windows submits overlapped reads and receives completions through an I/O completion port.
 - **Two queues.** *Demand* reads (a layer is waiting) are always submitted before *prefetch* reads.
 - **Eviction (LRFU).** Each expert keeps a decayed-frequency score `crf = crf·2^(−λΔt) + w`, where `w` is an access weight and `Δt` counts tokens processed by the main model. λ moves it between LFU and LRU. Scores survive eviction, so frequency is remembered. Default `λ = 0.01` (half-life 100 tokens).
 - **Victim choice.** As in Redis's approximated LRU, a victim is chosen by sampling 24 random slots and evicting the lowest score, without maintaining an ordered structure. Prefetched-but-unused blobs are discounted.
 - **Pinning.** Slots in use by the current layer are pinned and never evicted.
 - **Warm start.** The scores are saved at exit (`~/.cache/inferenz/<model>.<size>.scores`) and the highest-scoring experts are preloaded at the next start (`--hotlist`).
-- **Accounting.** Hits and misses are counted once, at routing time.
+- **VRAM.** On compatible CUDA systems, a second cache holds complete Q4L experts. At startup, the engine first allocates the GPU workspaces and supported layer weights and loads the CUDA kernels. It sizes the expert cache from the remaining free device memory, rounded down to whole experts and capped at the number in the model. If the driver refuses that allocation, it retries with fewer slots. The startup log reports the allocated slot count and GiB. The capacity stays fixed for the session. Startup fills it from the score-ranked warm set. When that set exceeds the host budget, RAM slots duplicated in VRAM can hold the next experts in score order. A prompt can also seed free slots from the experts selected most often in each layer. A bounded transfer budget limits the delay to the first token. During generation, frequency-based admission brings newly popular experts onto the GPU. A GPU hit updates the saved expert score.
+- **Accounting.** Host-cache hit rates cover requests sent to the host cache. The separate CPU and CUDA expert-route counters count assignments per token.
 
 ## Hiding the SSD behind compute
 
-For each MoE layer of a decode step:
+During hybrid decode, the engine submits a batch of resident experts to the GPU as soon as routing completes. The CPU handles host-cache lookups, disk requests, lookahead and the other experts while that batch is running. The shared expert can join the device batch, and lookahead skips weights already available on the GPU. Both paths combine the weighted results in routing order.
+
+For each MoE layer of a CPU decode step:
 
 1. **Route** (softmax over 512, top-10, renormalized).
 2. **Issue demand reads** for the non-resident experts of this layer.

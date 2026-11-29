@@ -84,7 +84,7 @@ int main(int argc, char **argv) {
                 double gn = 0;
                 for (int r = 0; r < rows; r++) { ge += (G[(size_t)5 * rows + r] - yref[r]) * (G[(size_t)5 * rows + r] - yref[r]); gn += yref[r] * yref[r]; }
                 ge = sqrt(ge / gn);
-                free(Y); free(X); free(G); free(tb); inz_xq_free(&xq);
+                free(Y); free(X); free(G); inz_aligned_free(tb); inz_xq_free(&xq);
             }
             printf("     matmul max|diff| %.2e   gemm y-relerr %.5f\n", me, ge);
             // speed: repeat matvec on a larger working set to stay out of cache
@@ -98,7 +98,7 @@ int main(int argc, char **argv) {
                    bytes / el / 1e9, (double)rows * cols * reps / el / 1e9, tq);
             free(row);
             inz_act_free(&a);
-            free(buf);
+            inz_aligned_free(buf);
         }
     return 0;
 }

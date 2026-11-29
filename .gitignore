@@ -4,6 +4,7 @@
 # build outputs
 /build/
 /inz
+/libinz_cuda.so
 /tests/test_chat
 /tests/test_chat_parse
 /tests/test_quant

@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include "file_io.h"
 
 #include "json.h"
 #include "util.h"
@@ -40,18 +40,18 @@ static int add_file(st_model *m, const char *path) {
     m->paths = realloc(m->paths, sizeof(char *) * (m->nfiles + 1));
     m->fds = realloc(m->fds, sizeof(int) * (m->nfiles + 1));
     m->paths[m->nfiles] = inz_strdup(path);
-    m->fds[m->nfiles] = open(path, O_RDONLY);
+    m->fds[m->nfiles] = open(path, O_RDONLY | INZ_BINARY);
     return m->nfiles++;
 }
 
 static bool load_header(st_model *m, int fi, char *err, size_t errlen) {
     uint64_t n;
-    if (pread(m->fds[fi], &n, 8, 0) != 8 || n > (256u << 20)) {
+    if (inz_pread(m->fds[fi], &n, 8, 0) != 8 || n > (256u << 20)) {
         snprintf(err, errlen, "%s: bad safetensors header", m->paths[fi]);
         return false;
     }
     char *h = inz_malloc(n + 1);
-    if (pread(m->fds[fi], h, n, 8) != (ssize_t)n) { free(h); snprintf(err, errlen, "short header read"); return false; }
+    if (inz_pread(m->fds[fi], h, n, 8) != (ssize_t)n) { free(h); snprintf(err, errlen, "short header read"); return false; }
     h[n] = 0;
     jval *root = json_parse(h, n, err, errlen);
     free(h);
@@ -213,7 +213,7 @@ bool st_available(const st_model *m, const st_tensor *t) {
 bool st_read(const st_model *m, const st_tensor *t, void *dst) {
     uint64_t done = 0;
     while (done < t->nbytes) {
-        ssize_t r = pread(m->fds[t->file], (char *)dst + done, t->nbytes - done, (off_t)(t->start + done));
+        ssize_t r = inz_pread(m->fds[t->file], (char *)dst + done, t->nbytes - done, (off_t)(t->start + done));
         if (r <= 0) return false;
         done += (uint64_t)r;
     }

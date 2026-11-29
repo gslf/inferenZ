@@ -7,7 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <time.h>
 
 #include "util.h"
@@ -17,7 +16,7 @@ diag_state g_diag;
 static const char *stage_names[DG_N_STAGES] = {
     "embed", "attn_norm", "attn_qkv", "attn_index", "attn_core", "attn_out", "ffn_norm", "router",
     "prefetch", "expert_hit", "expert_wait", "expert_miss", "shared_expert", "dense_ffn", "lm_head",
-    "sample", "draft", "verify_extra", "other"};
+    "sample", "draft", "verify_extra", "other", "cuda_experts"};
 
 const char *diag_stage_name(diag_stage s) { return s < DG_N_STAGES ? stage_names[s] : "?"; }
 
@@ -297,7 +296,7 @@ void diag_write_json(jw *w) {
         for (int s = 0; s < DG_N_STAGES; s++) {
             double sec = (double)g_diag.layer[l][s].cycles / hz;
             if (s >= DG_ATTN_NORM && s <= DG_ATTN_OUT) attn += sec;
-            else if (s == DG_EXPERT_HIT || s == DG_EXPERT_MISS) exp_ += sec;
+            else if (s == DG_EXPERT_HIT || s == DG_EXPERT_MISS || s == DG_GPU_EXPERT) exp_ += sec;
             else if (s == DG_EXPERT_WAIT) wait += sec;
             else other += sec;
         }

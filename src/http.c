@@ -1,22 +1,39 @@
 #define _GNU_SOURCE
 #include "http.h"
+#include <limits.h>
+#include <stdint.h>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET socket_fd;
+#define close_socket closesocket
+#define poll WSAPoll
+#define MSG_NOSIGNAL 0
+#define MSG_DONTWAIT 0
+static bool interrupted(void) { return WSAGetLastError() == WSAEINTR; }
+#else
 #include <arpa/inet.h>
-#include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/socket.h>
+#include <errno.h>
+typedef int socket_fd;
+#define close_socket close
+#define INVALID_SOCKET (-1)
+static bool interrupted(void) { return errno == EINTR; }
+#endif
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 struct http_conn {
-    int fd;
+    socket_fd fd;
     bool close_after;
     bool dead;
     http_handler h;
@@ -43,9 +60,9 @@ static const char *status_text(int s) {
 bool http_write_raw(http_conn *c, const void *p, size_t n) {
     const char *b = p;
     while (n && !c->dead) {
-        ssize_t w = send(c->fd, b, n, MSG_NOSIGNAL);
-        if (w < 0) {
-            if (errno == EINTR) continue;
+        ssize_t w = send(c->fd, b, n > INT_MAX ? INT_MAX : (int)n, MSG_NOSIGNAL);
+        if (w <= 0) {
+            if (w < 0 && interrupted()) continue;
             c->dead = true;
             return false;
         }
@@ -134,7 +151,8 @@ static void *conn_thread(void *arg) {
     for (;;) {
         // read until end of headers
         char *hend = NULL;
-        while (!(hend = memmem(buf, have, "\r\n\r\n", 4))) {
+        buf[have] = 0;
+        while (!(hend = strstr(buf, "\r\n\r\n"))) {
             if (have >= MAX_HDR) goto out;
             struct pollfd pf = {.fd = c->fd, .events = POLLIN};
             int pr = poll(&pf, 1, 120000);  // keep-alive idle timeout
@@ -142,6 +160,7 @@ static void *conn_thread(void *arg) {
             ssize_t r = recv(c->fd, buf + have, MAX_HDR - have, 0);
             if (r <= 0) goto out;
             have += (size_t)r;
+            buf[have] = 0;
         }
         size_t hlen = (size_t)(hend - buf) + 4;
         buf[hlen - 2] = 0;
@@ -189,28 +208,34 @@ static void *conn_thread(void *arg) {
     }
 out:
     free(buf);
-    close(c->fd);
+    close_socket(c->fd);
     free(c);
     return NULL;
 }
 
 int http_serve(const char *host, int port, http_handler h, void *ud, volatile int *stop) {
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa)) return -1;
+#else
     signal(SIGPIPE, SIG_IGN);
-    int s = socket(AF_INET, SOCK_STREAM, 0);
+#endif
+    socket_fd s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) return -1;
     int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
-    if (inet_pton(AF_INET, host, &a.sin_addr) != 1) { fprintf(stderr, "bad host %s\n", host); return -1; }
-    if (bind(s, (struct sockaddr *)&a, sizeof(a)) < 0) { perror("bind"); return -1; }
-    if (listen(s, 64) < 0) { perror("listen"); return -1; }
+    if (inet_pton(AF_INET, host, &a.sin_addr) != 1) { fprintf(stderr, "bad host %s\n", host); close_socket(s); return -1; }
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) < 0) { perror("bind"); close_socket(s); return -1; }
+    if (listen(s, 64) < 0) { perror("listen"); close_socket(s); return -1; }
     while (!stop || !*stop) {
         struct pollfd pf = {.fd = s, .events = POLLIN};
         if (poll(&pf, 1, 500) <= 0) continue;
         struct sockaddr_in ca;
         socklen_t cl = sizeof(ca);
-        int fd = accept(s, (struct sockaddr *)&ca, &cl);
-        if (fd < 0) continue;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        socket_fd fd = accept(s, (struct sockaddr *)&ca, &cl);
+        if (fd == INVALID_SOCKET) continue;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
         http_conn *c = calloc(1, sizeof(*c));
         c->fd = fd;
         c->h = h;
@@ -221,9 +246,9 @@ int http_serve(const char *host, int port, http_handler h, void *ud, volatile in
         pthread_attr_init(&at);
         pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&at, 1 << 20);
-        if (pthread_create(&t, &at, conn_thread, c) != 0) { close(fd); free(c); }
+        if (pthread_create(&t, &at, conn_thread, c) != 0) { close_socket(fd); free(c); }
         pthread_attr_destroy(&at);
     }
-    close(s);
+    close_socket(s);
     return 0;
 }

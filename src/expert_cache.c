@@ -3,12 +3,15 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <liburing.h>
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 #include "util.h"
@@ -34,7 +37,14 @@ typedef struct {
 } fifo;
 
 struct ec_cache {
+#ifdef _WIN32
+    HANDLE file, port;
+    OVERLAPPED *requests; // one stable address per destination slot, including bandwidth probes
+#else
     int fd;
+    struct io_uring ring;
+    bool ring_ok, fixed_bufs, fixed_file;
+#endif
     int n_layer, n_expert;
     uint64_t blob, coarse;
     uint64_t *off;
@@ -52,12 +62,13 @@ struct ec_cache {
     uint32_t tick;
     uint64_t *use_count;
     // io
-    struct io_uring ring;
-    bool ring_ok, fixed_bufs;
     int qd, inflight;
     fifo pq[2];
     uint64_t rng;
     ec_stats st;
+    void (*warm_observer)(void *, int, const void *);
+    bool (*device_cached)(void *context, int key);
+    void *warm_context;
 };
 
 static void fifo_init(fifo *f, int cap) { f->v = inz_malloc(sizeof(int32_t) * cap); f->cap = cap; f->head = f->tail = 0; }
@@ -90,6 +101,9 @@ static void crf_touch(ec_cache *c, int32_t key, float w) {
 ec_cache *ec_open(const ec_config *cfg, char *err, int errlen) {
     if (cfg->blob_bytes % 4096 || cfg->coarse_bytes % 4096) { snprintf(err, errlen, "expert blob sizes must be 4 KiB aligned"); return NULL; }
     ec_cache *c = inz_calloc(1, sizeof(*c));
+    c->warm_observer = cfg->warm_observer;
+    c->warm_context = cfg->warm_context;
+    c->device_cached = cfg->device_cached;
     c->n_layer = cfg->n_layer;
     c->n_expert = cfg->n_expert;
     c->blob = cfg->blob_bytes;
@@ -99,20 +113,31 @@ ec_cache *ec_open(const ec_config *cfg, char *err, int errlen) {
     memcpy(c->off, cfg->offset, nk * sizeof(uint64_t));
     for (size_t i = 0; i < nk; i++)
         if (c->off[i] % 4096) { snprintf(err, errlen, "expert offset not 4 KiB aligned"); free(c->off); free(c); return NULL; }
+#ifdef _WIN32
+    DWORD flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING;
+    c->file = CreateFileA(cfg->path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                          OPEN_EXISTING, flags, NULL);
+    if (c->file == INVALID_HANDLE_VALUE)
+        c->file = CreateFileA(cfg->path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                              OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    if (c->file == INVALID_HANDLE_VALUE) {
+        snprintf(err, errlen, "open %s: Windows error %lu", cfg->path, GetLastError());
+        ec_close(c); return NULL;
+    }
+#else
     c->fd = open(cfg->path, O_RDONLY | O_DIRECT);
     if (c->fd < 0) {
         c->fd = open(cfg->path, O_RDONLY);
         if (c->fd < 0) { snprintf(err, errlen, "open %s: %s", cfg->path, strerror(errno)); free(c->off); free(c); return NULL; }
         LOGI("expert cache: O_DIRECT unavailable, using buffered reads");
     }
+#endif
     uint64_t want = cfg->all_resident ? (uint64_t)nk * c->blob : cfg->cache_bytes;
     uint64_t slots = want / c->blob;
     if (slots > nk) slots = nk;
     if (slots < (uint64_t)cfg->n_expert) {
         snprintf(err, errlen, "cache needs at least %.2f GiB", cfg->n_expert * c->blob / 1073741824.0);
-        close(c->fd);
-        free(c->off);
-        free(c);
+        ec_close(c);
         return NULL;
     }
     c->n_slots = (uint32_t)slots;
@@ -139,6 +164,15 @@ ec_cache *ec_open(const ec_config *cfg, char *err, int errlen) {
     c->st.layer_misses = inz_calloc(cfg->n_layer, sizeof(uint64_t));
     c->st.slots = slots;
 
+#ifdef _WIN32
+    c->port = CreateIoCompletionPort(c->file, NULL, 0, 1);
+    if (!c->port) {
+        snprintf(err, errlen, "creating expert completion port failed (%lu)", GetLastError());
+        ec_close(c); return NULL;
+    }
+    c->requests = inz_calloc(slots, sizeof(OVERLAPPED));
+    LOGI("expert cache: %u slots, %.2f GiB, overlapped SSD reads", c->n_slots, c->arena_bytes / 1073741824.0);
+#else
     struct io_uring_params p;
     memset(&p, 0, sizeof(p));
     if (cfg->sqpoll_cpu >= 0) {
@@ -153,7 +187,7 @@ ec_cache *ec_open(const ec_config *cfg, char *err, int errlen) {
     }
     if (r < 0) { snprintf(err, errlen, "io_uring init: %s", strerror(-r)); ec_close(c); return NULL; }
     c->ring_ok = true;
-    io_uring_register_files(&c->ring, &c->fd, 1);
+    c->fixed_file = io_uring_register_files(&c->ring, &c->fd, 1) == 0;
     // fixed buffers need RLIMIT_MEMLOCK; plain reads are used otherwise
     uint64_t per = (1ull << 30) / c->blob * c->blob;
     if (per == 0) per = c->blob;
@@ -169,11 +203,25 @@ ec_cache *ec_open(const ec_config *cfg, char *err, int errlen) {
     LOGI("expert cache: %u slots x %.2f MiB = %.2f GiB (%s%s%s)", c->n_slots, c->blob / 1048576.0,
          c->arena_bytes / 1073741824.0, cfg->sqpoll_cpu >= 0 && (p.flags & IORING_SETUP_SQPOLL) ? "sqpoll, " : "",
          c->fixed_bufs ? "fixed buffers" : "plain buffers", c->coarse ? ", two-level planar experts" : "");
+#endif
     return c;
 }
 
 void ec_close(ec_cache *c) {
     if (!c) return;
+#ifdef _WIN32
+    while (c->inflight > 0) {
+        DWORD bytes;
+        ULONG_PTR key;
+        OVERLAPPED *ov;
+        GetQueuedCompletionStatus(c->port, &bytes, &key, &ov, INFINITE);
+        if (!ov) inz_die("failed to drain expert reads");
+        c->inflight--;
+    }
+    if (c->file && c->file != INVALID_HANDLE_VALUE) CloseHandle(c->file);
+    if (c->port) CloseHandle(c->port);
+    free(c->requests);
+#else
     if (c->ring_ok) {
         while (c->inflight > 0) {
             struct io_uring_cqe *cqe;
@@ -184,6 +232,7 @@ void ec_close(ec_cache *c) {
         io_uring_queue_exit(&c->ring);
     }
     if (c->fd >= 0) close(c->fd);
+#endif
     inz_munmap(c->arena, c->arena_bytes);
     free(c->slots); free(c->free_list); free(c->slot_of); free(c->crf); free(c->crf_tick);
     free(c->use_count); free(c->off); free(c->pq[0].v); free(c->pq[1].v);
@@ -208,18 +257,19 @@ static void read_range(const ec_cache *c, const ec_slot *s, uint64_t *off, uint6
     else { *off = 0; *len = c->blob; }
 }
 
-static void complete(ec_cache *c, struct io_uring_cqe *cqe) {
-    uint64_t data = io_uring_cqe_get_data64(cqe);
-    if (data == UINT64_MAX) { c->inflight--; return; }  // bandwidth probe read
-    int32_t slot = (int32_t)data;
+static void complete(ec_cache *c, int32_t slot, int bytes) {
     ec_slot *s = &c->slots[slot];
     uint64_t off, len;
     read_range(c, s, &off, &len);
-    if (cqe->res != (int)len) {
+    if (bytes != (int)len) {
+#ifdef _WIN32
+        inz_die("short expert read (key %d, got %d of %llu)", s->key, bytes, (unsigned long long)len);
+#else
         // short read / error: retry synchronously so correctness never depends on io_uring
         uint8_t *dst = c->arena + (uint64_t)slot * c->blob + off;
         ssize_t got = pread(c->fd, dst, len, (off_t)(c->off[s->key] + off));
         if (got != (ssize_t)len) inz_die("expert read failed (key %d): %s", s->key, strerror(errno));
+#endif
     }
     double lat = inz_now() - s->t_submit;
     c->st.read_lat_sum_s += lat;
@@ -229,20 +279,31 @@ static void complete(ec_cache *c, struct io_uring_cqe *cqe) {
     c->inflight--;
 }
 
+static void queue_read(ec_cache *c, int32_t slot, uint64_t offset, uint64_t part, unsigned len) {
+    uint8_t *dst = c->arena + (uint64_t)slot * c->blob + part;
+#ifdef _WIN32
+    OVERLAPPED *ov = &c->requests[slot];
+    *ov = (OVERLAPPED){.Offset = (DWORD)offset, .OffsetHigh = (DWORD)(offset >> 32)};
+    if (!ReadFile(c->file, dst, len, NULL, ov) && GetLastError() != ERROR_IO_PENDING)
+        inz_die("expert read submission failed (%lu)", GetLastError());
+#else
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&c->ring);
+    int fd = c->fixed_file ? 0 : c->fd;
+    if (c->fixed_bufs) {
+        uint64_t per = (1ull << 30) / c->blob * c->blob;
+        if (!per) per = c->blob;
+        io_uring_prep_read_fixed(sqe, fd, dst, len, offset, (int)(((uint64_t)slot * c->blob) / per));
+    } else io_uring_prep_read(sqe, fd, dst, len, offset);
+    if (c->fixed_file) sqe->flags |= IOSQE_FIXED_FILE;
+    io_uring_sqe_set_data64(sqe, (uint64_t)slot);
+#endif
+}
+
 static void submit_slot(ec_cache *c, int32_t slot) {
     ec_slot *s = &c->slots[slot];
     uint64_t off, len;
     read_range(c, s, &off, &len);
-    struct io_uring_sqe *sqe = io_uring_get_sqe(&c->ring);
-    uint8_t *dst = c->arena + (uint64_t)slot * c->blob + off;
-    if (c->fixed_bufs) {
-        uint64_t per = (1ull << 30) / c->blob * c->blob;
-        io_uring_prep_read_fixed(sqe, 0, dst, (unsigned)len, c->off[s->key] + off, (int)(((uint64_t)slot * c->blob) / per));
-    } else {
-        io_uring_prep_read(sqe, 0, dst, (unsigned)len, c->off[s->key] + off);
-    }
-    sqe->flags |= IOSQE_FIXED_FILE;
-    io_uring_sqe_set_data64(sqe, (uint64_t)slot);
+    queue_read(c, slot, c->off[s->key] + off, off, (unsigned)len);
     s->t_submit = inz_now();
     s->queued = 0;
     c->inflight++;
@@ -262,24 +323,50 @@ static void pump(ec_cache *c) {
         submit_slot(c, slot);
         n++;
     }
-    if (n) io_uring_submit(&c->ring);
+#ifndef _WIN32
+    if (n && io_uring_submit(&c->ring) < 0) inz_die("expert read submission failed");
+#else
+    (void)n;
+#endif
 }
 
-static void reap_one(ec_cache *c, bool block) {
-    struct io_uring_cqe *cqe;
-    int r = block ? io_uring_wait_cqe(&c->ring, &cqe) : io_uring_peek_cqe(&c->ring, &cqe);
-    if (r == 0) {
-        complete(c, cqe);
-        io_uring_cqe_seen(&c->ring, cqe);
+static bool next_completion(ec_cache *c, bool block, int32_t *slot, int *bytes) {
+#ifdef _WIN32
+    OVERLAPPED *ov = NULL;
+    DWORD got = 0;
+    ULONG_PTR key;
+    BOOL ok = GetQueuedCompletionStatus(c->port, &got, &key, &ov, block ? INFINITE : 0);
+    if (!ov) {
+        if (!ok && GetLastError() == WAIT_TIMEOUT) return false;
+        inz_die("expert completion port failed (%lu)", GetLastError());
     }
+    *slot = (int32_t)(ov - c->requests);
+    *bytes = ok ? (int)got : -1;
+#else
+    struct io_uring_cqe *cqe;
+    int r;
+    do {
+        r = block ? io_uring_wait_cqe(&c->ring, &cqe) : io_uring_peek_cqe(&c->ring, &cqe);
+    } while (r == -EINTR);
+    if (r == -EAGAIN) return false;
+    if (r < 0) inz_die("expert read completion: %s", strerror(-r));
+    *slot = (int32_t)io_uring_cqe_get_data64(cqe);
+    *bytes = cqe->res;
+    io_uring_cqe_seen(&c->ring, cqe);
+#endif
+    return true;
+}
+
+static bool reap_one(ec_cache *c, bool block) {
+    int32_t slot;
+    int bytes;
+    if (!next_completion(c, block, &slot, &bytes)) return false;
+    complete(c, slot, bytes);
+    return true;
 }
 
 void ec_poll(ec_cache *c) {
-    struct io_uring_cqe *cqe;
-    while (io_uring_peek_cqe(&c->ring, &cqe) == 0) {
-        complete(c, cqe);
-        io_uring_cqe_seen(&c->ring, cqe);
-    }
+    while (c->inflight && reap_one(c, false)) {}
     pump(c);
 }
 
@@ -294,6 +381,7 @@ static int32_t pick_victim(ec_cache *c) {
         ec_slot *sl = &c->slots[s];
         if (sl->state != S_READY || sl->pins > 0) continue;
         valid++;
+        if (c->device_cached && c->device_cached(c->warm_context, sl->key)) return s;
         float sc = crf_now(c, sl->key);
         if (sl->prefetched) sc *= 0.5f;   // never-used prefetches are cheap to drop
         if (sc < best_score) { best_score = sc; best = s; }
@@ -473,6 +561,14 @@ void ec_reset_stats(ec_cache *c) {
     c->st.slots = slots;
 }
 
+const void *ec_peek_full(ec_cache *c, int key) {
+    int slot = c->slot_of[key];
+    return slot >= 0 && c->slots[slot].state == S_READY && c->slots[slot].level == EC_FULL
+        ? c->arena + (size_t)slot*c->blob : NULL;
+}
+
+void ec_device_hit(ec_cache *c, int key) { crf_touch(c, key, 1.0f); }
+
 void ec_usage_counts(const ec_cache *c, uint64_t *out) {
     memcpy(out, c->use_count, sizeof(uint64_t) * (size_t)c->n_layer * c->n_expert);
 }
@@ -494,12 +590,18 @@ int ec_preload(ec_cache *c, const int32_t *pairs, int n_pairs) {
         pump(c);
         if (c->inflight) reap_one(c, true);
     }
+    if (c->warm_observer) for (int i = 0; i < n_pairs; i++) {
+        int key = pairs[2*i] * c->n_expert + pairs[2*i+1], slot = c->slot_of[key];
+        if (slot >= 0 && c->slots[slot].level == EC_FULL)
+            c->warm_observer(c->warm_context, key, c->arena + (size_t)slot*c->blob);
+    }
     return loaded;
 }
 
 uint64_t ec_slot_count(const ec_cache *c) { return c->n_slots; }
 
 double ec_probe_bandwidth(ec_cache *c, int n) {
+    if (c->inflight || fifo_len(&c->pq[0]) || fifo_len(&c->pq[1])) return 0;
     if ((uint32_t)n > c->n_free) n = (int)c->n_free;
     if (n <= 0) return 0;
     const uint64_t nk = (uint64_t)c->n_layer * c->n_expert;
@@ -508,18 +610,19 @@ double ec_probe_bandwidth(ec_cache *c, int n) {
     uint64_t r = 0x9E3779B97F4A7C15ull;
     while (done < n) {
         while (submitted < n && submitted - done < c->qd) {
-            struct io_uring_sqe *sqe = io_uring_get_sqe(&c->ring);
             uint64_t key = xs(&r) % nk;
-            uint8_t *dst = c->arena + (uint64_t)submitted * c->blob;
-            io_uring_prep_read(sqe, 0, dst, (unsigned)c->blob, c->off[key]);
-            sqe->flags |= IOSQE_FIXED_FILE;
-            io_uring_sqe_set_data64(sqe, UINT64_MAX);
+            queue_read(c, c->free_list[c->n_free - 1 - submitted], c->off[key], 0, (unsigned)c->blob);
             submitted++;
-            c->inflight++;
         }
-        io_uring_submit(&c->ring);
-        struct io_uring_cqe *cqe;
-        if (io_uring_wait_cqe(&c->ring, &cqe) == 0) { io_uring_cqe_seen(&c->ring, cqe); done++; c->inflight--; }
+#ifndef _WIN32
+        if (io_uring_submit(&c->ring) < 0) inz_die("SSD probe submission failed");
+#endif
+        int32_t slot;
+        int bytes;
+        if (next_completion(c, true, &slot, &bytes)) {
+            if (bytes != (int)c->blob) inz_die("short SSD probe read");
+            done++;
+        }
     }
     return (double)n * c->blob / (inz_now() - t0) / 1e9;
 }
@@ -572,6 +675,25 @@ int ec_load_and_preload(ec_cache *c, const char *path) {
         np++;
     }
     int loaded = ec_preload(c, pairs, np);
+    // If the warm set exceeds RAM, use GPU duplicates to make room for the
+    // next highest-scoring CPU experts. Keep the original scores for routing.
+    if (c->device_cached && np == n && n < (int)nk) {
+        int extra = 0;
+        for (int i = np-1; i >= 0 && n+extra < (int)nk && sc[order[n+extra]] > 0; i--) {
+            int key = order[i], slot = c->slot_of[key];
+            if (slot < 0 || !c->device_cached(c->warm_context,key)) continue;
+            ec_slot *s = &c->slots[slot];
+            if (s->state != S_READY || s->pins) continue;
+            memset(s,0,sizeof(*s)); s->key = -1;
+            c->slot_of[key] = -1;
+            c->free_list[c->n_free++] = slot;
+            int next = order[n+extra];
+            pairs[2*extra] = next / c->n_expert;
+            pairs[2*extra+1] = next % c->n_expert;
+            extra++;
+        }
+        loaded += ec_preload(c,pairs,extra);
+    }
     for (size_t k = 0; k < nk; k++) { c->crf[k] = sc[k]; c->crf_tick[k] = c->tick; }
     free(pairs);
     free(order);

@@ -603,7 +603,7 @@ void inz_act_alloc(inz_act *a, int n) {
 }
 
 void inz_act_free(inz_act *a) {
-    free(a->q); free(a->s); free(a->bsum); free(a->xrot); free(a->nb4);
+    inz_aligned_free(a->q); inz_aligned_free(a->s); inz_aligned_free(a->bsum); inz_aligned_free(a->xrot); inz_aligned_free(a->nb4);
     memset(a, 0, sizeof(*a));
 }
 
@@ -1386,7 +1386,7 @@ void inz_xq_alloc(inz_xq *x, int n, int K) {
 }
 
 void inz_xq_free(inz_xq *x) {
-    free(x->q); free(x->s); free(x->sum); free(x->tmp);
+    inz_aligned_free(x->q); inz_aligned_free(x->s); inz_aligned_free(x->sum); inz_aligned_free(x->tmp);
     memset(x, 0, sizeof(*x));
 }
 

@@ -9,6 +9,7 @@ so an interrupted download resumes where it stopped.
 
     python3 -I tools/hfget.py Qwen/Qwen3.8-Flash-Next-FP8 models/Qwen3.8-Flash-Next-FP8 [--workers 4] [--skip-vision]
 """
+from concurrent.futures import ThreadPoolExecutor
 import argparse
 import json
 import os
@@ -61,8 +62,12 @@ def main():
     ap.add_argument("--skip-vision", action="store_true")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
+    with open(os.path.join(a.out, ".hfget.log"), "a", buffering=1) as log:
+        download(a, log)
+
+
+def download(a, log):
     base = f"https://huggingface.co/{a.repo}/resolve/main/"
-    log = open(os.path.join(a.out, ".hfget.log"), "a", buffering=1)
 
     def say(msg):
         line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
@@ -142,7 +147,8 @@ def main():
 
     journal = open(journal_path, "a", buffering=1)
     lock = threading.Lock()
-    fds = {fn: os.open(os.path.join(a.out, fn), os.O_WRONLY) for fn in files}
+    fds = {fn: os.open(os.path.join(a.out, fn), os.O_WRONLY | getattr(os, "O_BINARY", 0)) for fn in files}
+    file_locks = {fn: threading.Lock() for fn in files}
     state = {"i": 0, "bytes": 0, "t0": time.time(), "last": 0.0, "class": None}
 
     def worker():
@@ -157,7 +163,23 @@ def main():
                 with lock:
                     todo.append((pr, fn, s, e))
                 continue
-            os.pwrite(fds[fn], data, s)
+            view = memoryview(data)
+            if hasattr(os, "pwrite"):
+                pos = s
+                while view:
+                    n = os.pwrite(fds[fn], view, pos)
+                    if not n:
+                        raise OSError("short shard write")
+                    view = view[n:]
+                    pos += n
+            else:
+                with file_locks[fn]:
+                    os.lseek(fds[fn], s, os.SEEK_SET)
+                    while view:
+                        n = os.write(fds[fn], view)
+                        if not n:
+                            raise OSError("short shard write")
+                        view = view[n:]
             with lock:
                 journal.write(f"{fn} {s} {e}\n")
                 state["bytes"] += e - s
@@ -170,14 +192,17 @@ def main():
                     say(f"class={pr} fetched {state['bytes'] / 1e9:.2f}/{left / 1e9:.2f} GB  "
                         f"{rate / 1e6:.2f} MB/s  eta {rem / max(rate, 1) / 3600:.1f} h")
 
-    th = [threading.Thread(target=worker, daemon=True) for _ in range(a.workers)]
-    for t in th:
-        t.start()
-    for t in th:
-        t.join()
-    for fd in fds.values():
-        os.fsync(fd)
-        os.close(fd)
+    try:
+        with ThreadPoolExecutor(max_workers=a.workers) as pool:
+            workers = [pool.submit(worker) for _ in range(a.workers)]
+            for future in workers:
+                future.result()
+        for fd in fds.values():
+            os.fsync(fd)
+    finally:
+        journal.close()
+        for fd in fds.values():
+            os.close(fd)
     say("complete")
 
 

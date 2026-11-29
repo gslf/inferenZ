@@ -20,6 +20,9 @@ enum { EC_COARSE = 1, EC_FULL = 2 };
 typedef struct ec_cache ec_cache;
 
 typedef struct {
+    void (*warm_observer)(void *context, int key, const void *blob);
+    bool (*device_cached)(void *context, int key);
+    void *warm_context;
     const char *path;          // GGUF file
     int n_layer;               // number of MoE layers indexed 0..n_layer-1
     int n_expert;              // experts per layer
@@ -71,6 +74,9 @@ int ec_resident_level(const ec_cache *c, int layer, int expert);  // 0 when abse
 static inline bool ec_is_resident(const ec_cache *c, int layer, int expert) { return ec_resident_level(c, layer, expert) > 0; }
 const ec_stats *ec_get_stats(const ec_cache *c);
 void ec_reset_stats(ec_cache *c);
+// Valid on the cache owner thread until the next cache operation.
+const void *ec_peek_full(ec_cache *c, int key);
+void ec_device_hit(ec_cache *c, int key);
 void ec_usage_counts(const ec_cache *c, uint64_t *out);
 // Preload (layer, expert) pairs at full level, highest priority first. Never evicts. Returns loaded count.
 int ec_preload(ec_cache *c, const int32_t *pairs, int n_pairs);

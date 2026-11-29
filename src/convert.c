@@ -208,7 +208,7 @@ static void write_mat(cvt *c, const char *src, const char *dst, int type, int ro
     void *buf = inz_aligned(64, nb);
     encode(W, rows, cols, type, rot8, c->o->threads, imx_get(dst, cols), buf);
     put(c, buf, nb);
-    free(buf);
+    inz_aligned_free(buf);
     free(W);
 }
 
@@ -224,7 +224,7 @@ static void write_fused(cvt *c, const char *sa, const char *sb, const char *dst,
     void *buf = inz_aligned(64, nb);
     encode(AB, 2 * rows_each, cols, type, rot8, c->o->threads, imx_get(dst, cols), buf);
     put(c, buf, nb);
-    free(buf); free(A); free(B); free(AB);
+    inz_aligned_free(buf); free(A); free(B); free(AB);
 }
 
 // small f32 tensor; zero_centered: the model multiplies by (1 + w), which is folded in here
@@ -476,18 +476,18 @@ int convert_run(const convert_opts *o) {
         void *buf = inz_aligned(64, mat_bytes(o->t_embed, Q_VOCAB, Q_H));
         encode(E, Q_VOCAB, Q_H, o->t_embed, false, o->threads, NULL, buf);
         put(&c, buf, mat_bytes(o->t_embed, Q_VOCAB, Q_H));
-        free(buf);
+        inz_aligned_free(buf);
         free(E);
         float *Hd = load(m, "lm_head.weight", &r, &cc);
         buf = inz_aligned(64, mat_bytes(o->t_head, Q_VOCAB, Q_H));
         encode(Hd, Q_VOCAB, Q_H, o->t_head, false, o->threads, imx_get("output.weight", Q_H), buf);
         put(&c, buf, mat_bytes(o->t_head, Q_VOCAB, Q_H));
-        free(buf);
+        inz_aligned_free(buf);
         if (o->t_head_screen > 0) {
             buf = inz_aligned(64, mat_bytes(o->t_head_screen, Q_VOCAB, Q_H));
             encode(Hd, Q_VOCAB, Q_H, o->t_head_screen, false, o->threads, imx_get("output.weight", Q_H), buf);
             put(&c, buf, mat_bytes(o->t_head_screen, Q_VOCAB, Q_H));
-            free(buf);
+            inz_aligned_free(buf);
         }
         free(Hd);
         progress(&c, "embeddings and head");
@@ -588,7 +588,7 @@ int convert_run(const convert_opts *o) {
         else snprintf(msg, sizeof(msg), "MTP experts");
         progress(&c, msg);
     }
-    free(layer_buf);
+    inz_aligned_free(layer_buf);
     if (!gguf_writer_close(c.w)) inz_die("convert: finalize failed");
     progress(&c, "done");
     tok_free(tok);

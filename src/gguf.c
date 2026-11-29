@@ -5,9 +5,11 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
 #include <sys/stat.h>
-#include <unistd.h>
+#include "file_io.h"
 
 #define GGUF_MAGIC 0x46554747u
 
@@ -76,14 +78,23 @@ static int cmp_off(const void *a, const void *b) {
 }
 
 gguf_file *gguf_open(const char *path, char *err, size_t errlen) {
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | INZ_BINARY);
     if (fd < 0) { snprintf(err, errlen, "open %s: %s", path, strerror(errno)); return NULL; }
     struct stat st;
-    fstat(fd, &st);
+    if (fstat(fd, &st) != 0 || st.st_size < 24) {
+        snprintf(err, errlen, "short or unreadable GGUF header"); close(fd); return NULL;
+    }
+#ifdef _WIN32
+    HANDLE mapping = CreateFileMappingW((HANDLE)_get_osfhandle(fd), NULL, PAGE_READONLY, 0, 0, NULL);
+    uint8_t *map = mapping ? MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) : NULL;
+    if (mapping) CloseHandle(mapping);
+    if (!map) { snprintf(err, errlen, "cannot map GGUF file"); close(fd); return NULL; }
+#else
     uint8_t *map = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) { snprintf(err, errlen, "mmap: %s", strerror(errno)); close(fd); return NULL; }
     // Header and metadata are read sequentially once; weights are accessed with explicit policies later.
     madvise(map, st.st_size, MADV_RANDOM);
+#endif
 
     gguf_file *g = calloc(1, sizeof(*g));
     g->fd = fd; g->map = map; g->size = st.st_size; g->path = strdup(path);
@@ -168,7 +179,11 @@ void gguf_close(gguf_file *g) {
     for (uint64_t i = 0; i < g->n_tensors && g->tensors; i++) free(g->tensors[i].name);
     free(g->kv);
     free(g->tensors);
+#ifdef _WIN32
+    if (g->map) UnmapViewOfFile(g->map);
+#else
     if (g->map) munmap(g->map, g->size);
+#endif
     if (g->fd >= 0) close(g->fd);
     free(g->path);
     free(g);

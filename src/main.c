@@ -31,7 +31,7 @@ static uint64_t parse_size(const char *s) {
 
 static void usage(void) {
     fprintf(stderr,
-            "inferenZ %s - Qwen3.8-Flash-Next on CPU with SSD expert streaming\n\n"
+            "inferenZ %s - Qwen3.8-Flash-Next with SSD expert streaming and automatic CPU/CUDA inference\n\n"
             "usage: inz <command> [options]\n\n"
             "commands:\n"
             "  serve    web UI, OpenAI-compatible API and live diagnostics\n"
@@ -58,7 +58,7 @@ static void usage(void) {
             "      --hotlist F         expert warm-start scores: file, auto or off (default auto)\n"
             "      --prefix-cache N    prompt openings (system block, tools) kept for later requests (default 2, 0 off)\n"
             "      --state-dir DIR     keep prompt states on disk across restarts and conversations (default auto:\n"
-            "                          ~/.cache/inferenz/state; off disables)\n"
+            "                          per-user inferenz cache; off disables)\n"
             "      --state-space GB    disk space for those states (default 16)\n"
             "      --no-read-ahead     do not read the reply back into the prompt state while idle\n"
             "      --route-trace FILE  record routing decisions for offline cache simulation\n"

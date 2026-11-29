@@ -31,7 +31,7 @@ int main(void) {
             assert(!memcmp(a, b, sizeof(float) * n * R));
             m[t].q.rot_seed--;
         }
-        free(data[0]); free(data[1]);
+        inz_aligned_free(data[0]); inz_aligned_free(data[1]);
     }
     // matrices sharing an input in one dispatch, the input quantized by it in slices == each kernel on its own
     // input quantized whole (K = 320: slices of 64)
@@ -68,7 +68,7 @@ int main(void) {
                     assert(!memcmp(Yg[i], Ys, sizeof(float) * n * rows[i]));
                 }
             }
-            free(data[0]); free(data[1]);
+            inz_aligned_free(data[0]); inz_aligned_free(data[1]);
         }
     for (int t = 0; t < N; t++) inz_act_free(&acts[t]);
     q_scratch_free(e);

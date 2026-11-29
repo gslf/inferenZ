@@ -33,7 +33,7 @@ int main(void) {
                 assert(out[i * R + r] == (i < n && r > 0 && r < R - 1 ? ref[i * R + r] : 12345));
         }
         for (int n = 0; n < N; n++) inz_act_free(&acts[n]);
-        free(data);
+        inz_aligned_free(data);
     }
     uint16_t half[R * C];
     float inputs[N * (C + 1)];
@@ -54,6 +54,6 @@ int main(void) {
     inz_act a; inz_act_alloc(&a, C); inz_act_quantize(&a, x, C, 0, 0);
     inz_matvec_rows(&m, &a, out, 0, R);
     for (int r = 0; r < R; r++) assert(fabsf(out[r] - (r % 2 ? -C : C)) < .1f);
-    inz_act_free(&a); free(data);
+    inz_act_free(&a); inz_aligned_free(data);
     printf("%s: distinct batch inputs match, Q8 accumulation does not overflow\n", inz_kernel_isa());
 }

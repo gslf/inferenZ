@@ -229,7 +229,7 @@ def main():
                 "-O2", "-march=native", "-std=gnu23", "-fopenmp",
                 "-ffunction-sections", "-fdata-sections", "-I", str(ROOT / "src"),
                 str(c), *[str(ROOT / "src" / f) for f in dependencies],
-                "-Wl,--gc-sections", "-lm", "-lpthread", "-luring", "-o", str(exe),
+                "-Wl,--gc-sections", "-lm", "-lpthread", "-luring", "-ldl", "-o", str(exe),
             ]
             subprocess.run(cmd, check=True)
             return exe
@@ -241,7 +241,7 @@ def main():
         check("top_k=1 keeps global maximum", int(values["winner"]), 9999)
         check("repeat penalty applies once per token ID", float(values["repeat_logit"]), 2.0)
 
-        h = build("head", HEAD, ["quant.c", "threadpool.c", "util.c", "sampler.c"])
+        h = build("head", HEAD, ["gpu.c", "quant.c", "threadpool.c", "util.c", "sampler.c"])
         try:
             subprocess.run([h], check=True, capture_output=True, text=True, timeout=3)
         except subprocess.TimeoutExpired:

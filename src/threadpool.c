@@ -3,14 +3,19 @@
 
 #include <cpuid.h>
 #include <immintrin.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <malloc.h>
+#else
 #include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -23,6 +28,11 @@ struct tp_pool {
     _Alignas(64) atomic_uint gen;      // job generation, workers wait for change
     _Alignas(64) atomic_llong cursor;  // next item to hand out
     _Alignas(64) atomic_int pending;   // workers still running current job
+#ifdef _WIN32
+    // High word identifies the dispatch. The low word counts workers that
+    // acquired its callback, with bit 31 set once the caller closes admission.
+    _Alignas(64) atomic_uint_fast64_t epoch;
+#endif
     _Alignas(64) atomic_int quit;
     int64_t n_items, grain;
     tp_fn fn;
@@ -47,8 +57,55 @@ bool tp_has_waitpkg(void) {
     return g_waitpkg;
 }
 
-static long futex(atomic_uint *addr, int op, unsigned val) {
-    return syscall(SYS_futex, (unsigned *)addr, op, val, NULL, NULL, 0);
+#ifdef _WIN32
+static void wait_gen(atomic_uint *addr, unsigned seen) {
+    WaitOnAddress(addr, &seen, sizeof(seen), INFINITE);
+}
+static void wake_workers(atomic_uint *addr) { WakeByAddressAll(addr); }
+
+void tp_detect_topology(tp_topology *t) {
+    memset(t, 0, sizeof(*t));
+    DWORD bytes = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &bytes);
+    char *buf = malloc(bytes);
+    unsigned fastest = 0;
+    if (buf && GetLogicalProcessorInformationEx(RelationProcessorCore, (void *)buf, &bytes)) {
+        for (DWORD off = 0; off < bytes;) {
+            SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *info = (void *)(buf + off);
+            PROCESSOR_RELATIONSHIP *core = &info->Processor;
+            if (core->EfficiencyClass > fastest) fastest = core->EfficiencyClass;
+            int first = 1;
+            for (int j = 0; j < core->GroupCount; j++) {
+                GROUP_AFFINITY mask = core->GroupMask[j];
+                for (int bit = 0; bit < 64 && t->n_cpu < TP_MAX; bit++) {
+                    if (!(mask.Mask & ((KAFFINITY)1 << bit))) continue;
+                    int i = t->n_cpu++;
+                    t->cpu_id[i] = 64 * mask.Group + bit;
+                    t->cpu_class[i] = core->EfficiencyClass;
+                    t->first_sibling[i] = first;
+                    first = 0;
+                }
+            }
+            off += info->Size;
+        }
+    }
+    free(buf);
+    if (!t->n_cpu) {
+        t->n_cpu = 1;
+        t->first_sibling[0] = 1;
+    }
+    for (int i = 0; i < t->n_cpu; i++) {
+        t->cpu_class[i] = (unsigned)t->cpu_class[i] < fastest;
+        if (t->cpu_class[i]) t->n_e++;
+        else { t->n_p++; t->n_p_cores += t->first_sibling[i]; }
+    }
+}
+#else
+static void wait_gen(atomic_uint *addr, unsigned seen) {
+    syscall(SYS_futex, (unsigned *)addr, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
+}
+static void wake_workers(atomic_uint *addr) {
+    syscall(SYS_futex, (unsigned *)addr, FUTEX_WAKE_PRIVATE, 1 << 30, NULL, NULL, 0);
 }
 
 static int read_int_file(const char *path, int def) {
@@ -92,6 +149,8 @@ void tp_detect_topology(tp_topology *t) {
     }
 }
 
+#endif
+
 int tp_default_cpus(const tp_topology *t, int *cpus, int max) {
     int k = 0;
     for (int cls = 0; cls < 2; cls++)
@@ -104,10 +163,15 @@ int tp_default_cpus(const tp_topology *t, int *cpus, int max) {
 
 static void pin_self(int cpu) {
     if (cpu < 0) return;
+#ifdef _WIN32
+    GROUP_AFFINITY affinity = {.Mask = (KAFFINITY)1 << (cpu % 64), .Group = (WORD)(cpu / 64)};
+    SetThreadGroupAffinity(GetCurrentThread(), &affinity, NULL);
+#else
     cpu_set_t s;
     CPU_ZERO(&s);
     CPU_SET(cpu, &s);
     pthread_setaffinity_np(pthread_self(), sizeof(s), &s);
+#endif
 }
 
 static void run_job(tp_pool *p, int tid) {
@@ -134,6 +198,27 @@ static void run_job(tp_pool *p, int tid) {
 
 typedef struct { tp_pool *p; int tid; } warg;
 
+#if defined(__WAITPKG__)
+#define monitor_gen _umonitor
+#define idle_wait() _umwait(1, __rdtsc() + 20000)
+#else
+__attribute__((target("waitpkg"))) static void monitor_gen(void *addr) { _umonitor(addr); }
+__attribute__((target("waitpkg"))) static void idle_wait(void) { _umwait(1, __rdtsc() + 20000); }
+
+#endif
+
+#ifdef _WIN32
+#define TP_CLOSED UINT64_C(0x80000000)
+static bool enter_job(tp_pool *p, unsigned generation) {
+    uint_fast64_t epoch = atomic_load_explicit(&p->epoch, memory_order_relaxed);
+    while ((epoch >> 32) == generation && !(epoch & TP_CLOSED)) {
+        if (atomic_compare_exchange_weak_explicit(&p->epoch, &epoch, epoch + 1,
+                memory_order_acquire, memory_order_relaxed)) return true;
+    }
+    return false;
+}
+#endif
+
 static void *worker(void *arg) {
     warg *w = arg;
     tp_pool *p = w->p;
@@ -150,11 +235,11 @@ static void *worker(void *arg) {
             g = atomic_load_explicit(&p->gen, memory_order_acquire);
             if (g != seen || atomic_load_explicit(&p->quit, memory_order_relaxed)) break;
             if (wp) {
-                _umonitor((void *)&p->gen);
+                monitor_gen((void *)&p->gen);
                 g = atomic_load_explicit(&p->gen, memory_order_acquire);
                 if (g != seen) break;
                 // ~20k TSC cycles max per wait (C0.1 state, fast wake)
-                _umwait(1, __rdtsc() + 20000);
+                idle_wait();
                 if (++spins > 40) break;
             } else {
                 _mm_pause();
@@ -163,19 +248,28 @@ static void *worker(void *arg) {
         }
         if (atomic_load(&p->quit)) return NULL;
         if (g == seen) {
-            futex(&p->gen, FUTEX_WAIT_PRIVATE, seen);
+            wait_gen(&p->gen, seen);
             continue;
         }
         seen = g;
+#ifdef _WIN32
+        if (!enter_job(p, g)) continue;
         run_job(p, tid);
-        if (atomic_fetch_sub_explicit(&p->pending, 1, memory_order_acq_rel) == 1) {
-            // last worker: nothing else to do, main thread spins on pending
-        }
+        if (p->each) atomic_fetch_sub_explicit(&p->pending, 1, memory_order_release);
+        atomic_fetch_sub_explicit(&p->epoch, 1, memory_order_acq_rel);
+#else
+        run_job(p, tid);
+        atomic_fetch_sub_explicit(&p->pending, 1, memory_order_acq_rel);
+#endif
     }
 }
 
 tp_pool *tp_create(int n_threads, const int *cpus) {
+#ifdef _WIN32
+    tp_pool *p = _aligned_malloc(sizeof(*p), 64);
+#else
     tp_pool *p = aligned_alloc(64, sizeof(*p));
+#endif
     if (!p) return NULL;
     memset(p, 0, sizeof(*p));
     tp_topology topo;
@@ -196,12 +290,17 @@ tp_pool *tp_create(int n_threads, const int *cpus) {
         for (; k < n_threads; k++) p->cpus[k] = -1;
     }
     p->collect = true;
+    tp_has_waitpkg();  // initialize before creating workers
     pin_self(p->cpus[0]);
     for (int i = 1; i < n_threads; i++) {
         warg *w = malloc(sizeof(*w));
         w->p = p;
         w->tid = i;
-        pthread_create(&p->th[i], NULL, worker, w);
+        if (pthread_create(&p->th[i], NULL, worker, w) != 0) {
+            free(w);
+            p->n = i;
+            break;
+        }
     }
     return p;
 }
@@ -210,9 +309,13 @@ void tp_destroy(tp_pool *p) {
     if (!p) return;
     atomic_store(&p->quit, 1);
     atomic_fetch_add(&p->gen, 1);
-    futex(&p->gen, FUTEX_WAKE_PRIVATE, 1 << 30);
+    wake_workers(&p->gen);
     for (int i = 1; i < p->n; i++) pthread_join(p->th[i], NULL);
+#ifdef _WIN32
+    _aligned_free(p);
+#else
     free(p);
+#endif
 }
 
 int tp_size(const tp_pool *p) { return p->n; }
@@ -222,10 +325,26 @@ static void dispatch(tp_pool *p) {
     p->stats.jobs++;
     if (p->n == 1) { run_job(p, 0); return; }
     atomic_store_explicit(&p->pending, p->n - 1, memory_order_relaxed);
+#ifdef _WIN32
+    unsigned next = atomic_load_explicit(&p->gen, memory_order_relaxed) + 1;
+    atomic_store_explicit(&p->epoch, (uint64_t)next << 32, memory_order_release);
+#endif
     atomic_fetch_add_explicit(&p->gen, 1, memory_order_release);
-    futex(&p->gen, FUTEX_WAKE_PRIVATE, 1 << 30);
+    wake_workers(&p->gen);
     run_job(p, 0);
+#ifdef _WIN32
+    // A worker descheduled before claiming any work cannot delay the next
+    // projection. tp_each still runs exactly once on every worker.
+    if (p->each)
+        while (atomic_load_explicit(&p->pending, memory_order_acquire)) _mm_pause();
+    uint_fast64_t active = atomic_fetch_or_explicit(&p->epoch, TP_CLOSED, memory_order_acq_rel);
+    while ((uint32_t)active & (TP_CLOSED - 1)) {
+        _mm_pause();
+        active = atomic_load_explicit(&p->epoch, memory_order_acquire);
+    }
+#else
     while (atomic_load_explicit(&p->pending, memory_order_acquire) != 0) _mm_pause();
+#endif
 }
 
 void tp_for(tp_pool *p, int64_t n, int64_t grain, tp_fn fn, void *ctx) {
